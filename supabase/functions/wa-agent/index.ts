@@ -1245,6 +1245,58 @@ async function conferirIntervalo(
   return avisoIntervalo(nome);
 }
 
+// ---- confirmacao do sinal de alarme ----
+const ESQUEMA_SINAL = {
+  type: "json_schema",
+  json_schema: {
+    name: "sinal", strict: true,
+    schema: {
+      type: "object", additionalProperties: false, required: ["nivel"],
+      properties: { nivel: { type: "string", enum: ["emergencia", "alerta", "nenhum"] } },
+    },
+  },
+} as const;
+
+/**
+ * A lista de palavras achou algo; o modelo le a mensagem inteira e diz se e
+ * mesmo um sinal de alarme da crianca AGORA. Se a checagem falhar, vale a
+ * lista (na duvida, protege).
+ */
+async function confirmarSinal(texto: string): Promise<"emergencia" | "alerta" | "nenhum"> {
+  const chave = Deno.env.get("OPENAI_API_KEY");
+  const porLista = RE_GRAVE.test(texto.toLowerCase()) ? "emergencia" : "alerta";
+  if (!chave) return porLista;
+  try {
+    const r = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${chave}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: Deno.env.get("WA_INTERP_MODEL") ?? "gpt-4o-mini",
+        temperature: 0, max_tokens: 20, response_format: ESQUEMA_SINAL,
+        messages: [
+          { role: "system", content:
+            "Você lê a mensagem de uma família para o pediatra e diz se ela relata um sinal de alarme " +
+            "REAL na criança (ou paciente), acontecendo agora ou nas últimas horas.\n" +
+            "emergencia: convulsão, lábios/rosto roxos, muita dificuldade para respirar ou peito afundando, " +
+            "não acorda, manchas roxas que não somem, desmaio.\n" +
+            "alerta: muito molinho/prostrado, não mama/não bebe, sem xixi, vomitando tudo, choro que não para, " +
+            "gemência, respiração rápida, bebê pequeno com febre.\n" +
+            "nenhum: a palavra aparece em outro sentido (\"que Deus derrame bênçãos\", \"morri de rir\"), " +
+            "é negada (\"não está roxo\"), é do passado já resolvido, é sobre outra pessoa saudável, " +
+            "é dúvida hipotética, ou os sintomas são leves (catarro, tosse, remela, febre comum em criança maior)." },
+          { role: "user", content: texto.slice(0, 3000) },
+        ],
+      }),
+    });
+    const j = await r.json().catch(() => ({}));
+    const n = JSON.parse(j?.choices?.[0]?.message?.content ?? "null")?.nivel;
+    return n === "emergencia" || n === "alerta" || n === "nenhum" ? n : porLista;
+  } catch (e) {
+    console.error("confirmar sinal:", e instanceof Error ? e.message : e);
+    return porLista;
+  }
+}
+
 // ---- nao repetir pergunta ----
 // A instrucao sozinha nao bastou: no teste do caso da Isabel o modelo
 // perguntou "esta comendo, bebendo e fazendo xixi?" em 4 respostas seguidas.
@@ -1417,8 +1469,11 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   // "avermelhado") nao conta como sinal de alarme.
   const tFala = t.replace(/\[(foto|v[íi]deo|figurinha|arquivo)[^\]]*\]/gi, " ");
   const { data: bandeira } = await sb.rpc("nx_wa_has_redflag", { t: tFala, p_meses: meses ?? null });
-  if (bandeira === true) {
-    const grave = RE_GRAVE.test(tFala);
+  // A lista de palavras so levanta a suspeita; quem confirma, lendo o contexto,
+  // e o modelo ("que o Senhor derrame bencaos" nao e AVC).
+  const sinal = bandeira === true ? await confirmarSinal(texto) : null;
+  if (sinal && sinal !== "nenhum") {
+    const grave = sinal === "emergencia";
     const msg = grave ? MSG_EMERGENCIA : MSG_ALERTA;
     await sb.rpc("nx_agent_aplicar", {
       p_conv: conv, p_risco: grave ? "emergencia" : "muito_urgente", p_encaminhar: true,
