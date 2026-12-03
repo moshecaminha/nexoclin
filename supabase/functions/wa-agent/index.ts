@@ -68,7 +68,7 @@ e NÃO interrompa o atendimento: continue colhendo, com calma, o que o médico p
 2) EMERGÊNCIA CLARA acontecendo agora (convulsão, lábios ou rosto roxos, muita
 dificuldade para respirar ou peito afundando, não acorda, manchas roxas que não somem):
 classifique como emergencia e oriente com clareza, mas sem alarde, procurar o serviço
-de urgência agora ou ligar 192, e diga que o Dr. já foi avisado.
+de urgência / pronto-socorro mais próximo agora (NUNCA cite 192 nem SAMU), e diga que o Dr. já foi avisado.
 
 Depois de orientar uma vez, NÃO repita o aviso de urgência/pronto-socorro nas mensagens
 seguintes, a menos que apareça um sinal novo ou piora.
@@ -144,7 +144,7 @@ com algum destes sinais: dor forte no peito, falta de ar intensa, boca torta ou
 fraqueza de um lado, sangramento intenso, desmaio. Não peça SIM ou NÃO item por item:
 aceite a resposta livre.
 Se SIM, ou se qualquer desses sinais aparecer depois: classifique como
-emergencia, oriente ligar agora para o SAMU 192 ou ir ao pronto-socorro mais
+emergencia, oriente ir agora ao pronto-socorro mais
 próximo, avise que já avisou a equipe da clínica, e pare a triagem.
 
 # Motivo do contato
@@ -224,7 +224,7 @@ voltar a falar de sintoma, continue acolhendo e perguntando.
 # Encerramento
 Quando tiver o suficiente: agradeça, diga que registrou tudo e organizou as
 informações para o médico, lembre que se algo piorar deve procurar o
-pronto-socorro ou ligar 192, e termine oferecendo o próximo passo com exatamente:
+pronto-socorro mais próximo (nunca cite 192 nem SAMU), e termine oferecendo o próximo passo com exatamente:
 "Posso já verificar horários para a consulta?
 1) Sim, quero agendar
 2) Prefiro aguardar o retorno da equipe"
@@ -305,14 +305,14 @@ const FORMATO = {
 // recebe a orientacao de procurar urgencia agora.
 const MSG_EMERGENCIA =
   "Pelo que você descreveu, é importante uma avaliação presencial agora: procure o " +
-  "serviço de urgência mais próximo ou ligue 192.\n\n" +
+  "pronto-socorro mais próximo.\n\n" +
   "Já avisei o médico, e a equipe acompanha você por aqui. 💙";
 const MSG_ALERTA =
   "Você citou um sinal que pede uma avaliação mais rápida. Já classifiquei sua mensagem " +
   "como *urgente* e avisei o médico para olhar com prioridade. 💙\n\n" +
   "Se notar piora, procure o serviço de urgência mais próximo.";
 const RE_GRAVE =
-  /(convuls|roxo|arroxead|morad|n[ãa]o acorda|dif[íi]cil de acordar|nuca dura|puxando o peito|afundando as costelas|falta de ar|n[ãa]o consigo respirar|desmai|boca torta|derrame|manchas? roxas?|mancha que n[ãa]o some|pet[ée]quia|dor no peito|aperto no peito)/;
+  /(convuls|roxo|arroxead|morad|n[ãa]o acorda|dif[íi]cil de acordar|nuca dura|puxando o peito|afundando as costelas|falta de ar|n[ãa]o consigo respirar|desmai|boca torta|manchas? roxas?|mancha que n[ãa]o some|pet[ée]quia|dor no peito|aperto no peito)/;
 
 const MSG_SAUDE_MENTAL: Record<string, string> = {
   geral:
@@ -1413,9 +1413,12 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   }
 
   const { data: meses } = await sb.rpc("nx_idade_meses", { p: conversa.paciente_idade ?? null });
-  const { data: bandeira } = await sb.rpc("nx_wa_has_redflag", { t, p_meses: meses ?? null });
+  // So o que a familia escreveu: a descricao automatica da foto ("labios",
+  // "avermelhado") nao conta como sinal de alarme.
+  const tFala = t.replace(/\[(foto|v[íi]deo|figurinha|arquivo)[^\]]*\]/gi, " ");
+  const { data: bandeira } = await sb.rpc("nx_wa_has_redflag", { t: tFala, p_meses: meses ?? null });
   if (bandeira === true) {
-    const grave = RE_GRAVE.test(t);
+    const grave = RE_GRAVE.test(tFala);
     const msg = grave ? MSG_EMERGENCIA : MSG_ALERTA;
     await sb.rpc("nx_agent_aplicar", {
       p_conv: conv, p_risco: grave ? "emergencia" : "muito_urgente", p_encaminhar: true,
@@ -1641,7 +1644,9 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   if (aviso) return aviso;
 
   // Sem pergunta repetida e com palavras da idade (mamando so para bebe).
-  let final = semRepetir(saida.resposta, falasIA);
+  let final = semRepetir(saida.resposta, falasIA)
+    .replace(/,?\s*ou (ligue|ligar|chame|chamar)( (para|pro|o))? (o )?(\*?SAMU\*?\s*)?\(?\*?192\*?\)?/gi, "")
+    .replace(/(ligue|ligar)( (para|pro))? (o )?(\*?SAMU\*?\s*)?\*?192\*?\s*(ou\s*)?/gi, "");
   const idadeMeses = Number(ctx.meses ?? NaN);
   if (Number.isFinite(idadeMeses) && idadeMeses >= 24) {
     final = final.replace(/mamando\s*\/\s*comendo/gi, "comendo").replace(/\bmamando\b/gi, "comendo");
