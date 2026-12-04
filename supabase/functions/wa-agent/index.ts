@@ -364,7 +364,7 @@ const MSG_AGUARDA =
 const RE_DIRETA =
   /(pre[çc]o|valor da consulta|quanto (custa|[ée]|fica|sai)|honor[áa]rio|cupom|desconto|remarc|desmarc|cancelar|teleconsulta|telemedicin|por v[ií]deo|online|presencial)/;
 const RE_AGENDAR =
-  /(agendar|marcar (uma )?consulta|quero marcar|hor[áa]rios? (livres?|dispon[íi]ve(l|is))|tem vaga|(pode|consegue|d[áa] (pra|para)) (me )?atender|encaix|consulta (pra|para|amanh|hoje|dia|segunda|ter[çc]a|quarta|quinta|sexta|s[áa]bado))/;
+  /(agendar|marcar (uma )?consulta|quero marcar|hor[áa]rios? (livres?|dispon[íi]ve(l|is))|tem vaga|(pode|consegue|d[áa] (pra|para)) (me )?atender|encaix|(?<![uú]ltima )consulta (pra|para|amanh|hoje|dia|segunda|ter[çc]a|quarta|quinta|sexta|s[áa]bado))/;
 
 // Cara de resposta a cada passo do agendamento. Se a mae voltou a falar do
 // sintoma no meio ("39 de febre"), a triagem responde e o passo fica onde esta.
@@ -1184,13 +1184,22 @@ const RE_DATA_CONSULTA =
 
 const RE_NAO = /^\s*(n[ãa]o|nao sou|ainda n[ãa]o|primeira (vez|consulta)|nunca)/i;
 
-function avisoIntervalo(nome: string | null): string {
+function avisoIntervalo(nome: string | null, idadeMeses: number | null = null): string {
   const quem = nome ? `do(a) *${nome}*` : "da criança";
+  const n = idadeMeses == null ? null : intervaloMeses(idadeMeses);
+  const daIdade = n == null ? "" : `Para a idade ${nome ? `do(a) ${nome}` : "da criança"}, o recomendado é uma consulta ` +
+    (n === 1 ? "*por mês*" : `a cada *${n} meses*`) + ".\n\n";
   return "🔒 *Pré-atendimento pausado*\n\n" +
     `Pelo nosso protocolo de segurança, a última consulta ${quem} passou do intervalo recomendado ` +
     "para a idade dele(a). Com o acompanhamento desatualizado, qualquer orientação clínica pelo " +
     "WhatsApp pode trazer riscos à saúde da criança. Por isso, não consigo seguir com a sua dúvida por aqui.\n\n" +
     "Para continuarmos, o caminho é agendar uma consulta. Se preferir, posso chamar a secretária.\n\n" +
+    daIdade +
+    "📅 *Intervalo entre consultas de rotina*\n" +
+    "• Até 1 ano: todo mês\n" +
+    "• De 1 ano a 1 ano e meio: a cada 2 meses\n" +
+    "• De 1 ano e meio a 4 anos: a cada 3 meses\n" +
+    "• A partir de 4 anos: a cada 6 meses\n\n" +
     "*1* para agendar · *2* para falar com a secretária\n\n" +
     "_O intervalo entre consultas pode variar conforme a necessidade de cada criança._";
 }
@@ -1242,7 +1251,7 @@ async function conferirIntervalo(
       atencao: true }],
   });
   const nome = String(dados.paciente_nome ?? c.paciente_nome ?? "").split(/\s+/)[0] || null;
-  return avisoIntervalo(nome);
+  return avisoIntervalo(nome, meses);
 }
 
 // ---- confirmacao do sinal de alarme ----
@@ -1702,6 +1711,19 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   let final = semRepetir(saida.resposta, falasIA)
     .replace(/,?\s*ou (ligue|ligar|chame|chamar)( (para|pro|o))? (o )?(\*?SAMU\*?\s*)?\(?\*?192\*?\)?/gi, "")
     .replace(/(ligue|ligar)( (para|pro))? (o )?(\*?SAMU\*?\s*)?\*?192\*?\s*(ou\s*)?/gi, "");
+  // Atendimento novo comeca SEMPRE por quem e o paciente e a idade (pedido do
+  // Rafael): o modelo as vezes pula direto para os sintomas.
+  const temIdade = !!(ctx.paciente_idade || juntos.paciente_idade);
+  if (!temIdade && risco !== "emergencia" && !/idade/i.test(final)) {
+    const crs = (ctx.quem?.criancas ?? []).map((c: any) => c?.nome).filter(Boolean);
+    const nomeConv = String(juntos.paciente_nome ?? ctx.paciente_nome ?? "").trim();
+    const pergunta = nomeConv
+      ? `É sobre ${nomeConv.split(/\s+/)[0]}, certo? Qual a idade dele(a) hoje?`
+      : crs.length === 1
+        ? `É sobre ${crs[0]}? Qual a idade dele(a) hoje?`
+        : "Para quem é o atendimento? Me diga o *nome* e a *idade* da criança, por favor.";
+    final = `Obrigada por contar. Antes de seguir, preciso confirmar quem é o paciente. ${pergunta}`;
+  }
   const idadeMeses = Number(ctx.meses ?? NaN);
   if (Number.isFinite(idadeMeses) && idadeMeses >= 24) {
     final = final.replace(/mamando\s*\/\s*comendo/gi, "comendo").replace(/\bmamando\b/gi, "comendo");
