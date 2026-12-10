@@ -11,6 +11,8 @@
 //   contas_livres { clinic_id }  (admin da plataforma) contas da Zernio sem clinica
 //   vincular    { clinic_id, account_id }  (admin da plataforma) liga uma delas
 //   configurar  (x-nx-internal) cadastra/atualiza o webhook da Zernio.
+//   sincronizar_templates { account_id? } (x-nx-internal) cria na Zernio os
+//               modelos de mensagem que faltam (tambem roda ao conectar).
 //
 // Travas: so gestor/admin conecta; a conta tem de estar no profile da
 // NexoClin na Zernio; e nao pode estar ligada a outra clinica.
@@ -63,6 +65,54 @@ async function configurarWebhook() {
   }, r.ok ? 200 : 502);
 }
 
+// Exemplos que a Meta exige para cada variavel, por modelo. O que nao estiver
+// aqui recebe um exemplo generico.
+const EXEMPLOS: Record<string, string[]> = {
+  confirmacao_agendamento: ["Maria", "Dr. Rafael", "12/12", "14:00"],
+  lembrete_consulta_24h: ["Maria", "12/12", "14:00", "Dr. Rafael"],
+  lembrete_consulta_2h: ["Maria", "14:00"],
+  agendamento_solicitado: ["Ana", "Maria"],
+  cancelamento: ["Ana", "12/12", "14:00"],
+  consulta_confirmada: ["Ana", "12/12", "14:00"],
+};
+
+/**
+ * Cria na conta da Zernio todo modelo de mensagem ativo da NexoClin que ainda
+ * nao existe la. Os envios fora da janela de 24h (confirmacao, lembretes de
+ * consulta) so saem com modelo aprovado NA CONTA DO NUMERO: sem isto, uma
+ * clinica que conecta um numero novo fica sem confirmacao e sem lembrete.
+ */
+// deno-lint-ignore no-explicit-any
+async function sincronizarTemplates(admin: any, conta: string, clinic_id: string | null) {
+  const q = new URLSearchParams({ accountId: conta });
+  const lista = await zernio(`/whatsapp/templates?${q}`);
+  if (!lista.ok) return { erro: "falha ao listar modelos", zernio: lista.body };
+  const existentes = new Set(((lista.body?.templates ?? []) as any[])
+    .map((t) => `${t?.name}|${t?.language}`));
+
+  let sel = admin.from("wa_templates").select("*").eq("ativo", true).neq("category", "AUTHENTICATION");
+  sel = clinic_id ? sel.or(`clinic_id.is.null,clinic_id.eq.${clinic_id}`) : sel.is("clinic_id", null);
+  const { data: modelos, error } = await sel;
+  if (error) return { erro: error.message };
+
+  const resultado: Record<string, string> = {};
+  for (const m of modelos ?? []) {
+    if (existentes.has(`${m.name}|${m.language}`)) { resultado[m.name] = "já existe"; continue; }
+    const n = Number(m.variables ?? 0);
+    const ex = Array.from({ length: n }, (_, i) => EXEMPLOS[m.name]?.[i] ?? `exemplo ${i + 1}`);
+    const comps: any[] = [];
+    if (m.header) comps.push({ type: "header", format: "text", text: m.header });
+    comps.push({ type: "body", text: m.body, ...(n ? { example: { body_text: [ex] } } : {}) });
+    if (m.footer) comps.push({ type: "footer", text: m.footer });
+    const r = await zernio("/whatsapp/templates", {
+      accountId: conta, name: m.name, category: m.category, language: m.language, components: comps,
+    });
+    resultado[m.name] = r.ok ? String(r.body?.template?.status ?? "criado")
+      : `erro: ${JSON.stringify(r.body).slice(0, 200)}`;
+  }
+  return { ok: true, modelos: resultado };
+}
+
 /** Contas de WhatsApp no profile da NexoClin na Zernio. */
 async function contasDoProfile(): Promise<any[]> {
   const q = new URLSearchParams({ profileId: PROFILE, platform: "whatsapp", page: "1", limit: "100" });
@@ -108,7 +158,8 @@ async function gravarConta(
       verificado_em: agora, connected_at: agora,
     });
     if (errIns) return json({ erro: "falha ao gravar", detalhe: errIns.message }, 500);
-    return json({ ok: true, status: "conectado", numero: acc?.username, coexistencia, adicional: true });
+    const modelos = await sincronizarTemplates(admin, conta, clinic_id).catch((e) => ({ erro: String(e) }));
+    return json({ ok: true, status: "conectado", numero: acc?.username, coexistencia, adicional: true, modelos });
   }
   const { error: errUp } = await admin.from("clinic_whatsapp").upsert({
     clinic_id, provider: "zernio",
@@ -123,7 +174,8 @@ async function gravarConta(
   }, { onConflict: "clinic_id" });
   if (errUp) return json({ erro: "falha ao gravar", detalhe: errUp.message }, 500);
 
-  return json({ ok: true, status: "conectado", numero: acc?.username, coexistencia });
+  const modelos = await sincronizarTemplates(admin, conta, clinic_id).catch((e) => ({ erro: String(e) }));
+  return json({ ok: true, status: "conectado", numero: acc?.username, coexistencia, modelos });
 }
 
 Deno.serve(async (req) => {
@@ -136,6 +188,19 @@ Deno.serve(async (req) => {
   if (b?.acao === "configurar") {
     if (!INTERNO || req.headers.get("x-nx-internal") !== INTERNO) return json({ erro: "forbidden" }, 403);
     return await configurarWebhook();
+  }
+
+  // Cria os modelos que faltam em uma conta (ou em todas as contas Zernio
+  // conectadas, sem account_id). Interno.
+  if (b?.acao === "sincronizar_templates") {
+    if (!INTERNO || req.headers.get("x-nx-internal") !== INTERNO) return json({ erro: "forbidden" }, 403);
+    const admin = createClient(URL_SB, SRV);
+    const { data: nums } = await admin.from("wa_numeros").select("clinic_id, access_token, phone_number_id")
+      .eq("provider", "zernio");
+    const alvo = (nums ?? []).filter((n: any) => !b?.account_id || n.access_token === b.account_id);
+    const saida: Record<string, unknown> = {};
+    for (const n of alvo) saida[n.phone_number_id] = await sincronizarTemplates(admin, n.access_token, n.clinic_id);
+    return json({ ok: true, contas: saida });
   }
 
   // Modelo aprovado pela Meta para lembrar de agendar depois das 24h (fora da
