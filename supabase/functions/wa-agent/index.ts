@@ -293,16 +293,8 @@ const FORMATO = {
           type: "string",
           enum: ["nenhum", "clinico", "administrativo", "pedido_humano"],
         },
-        mensagem_tipo: {
-          type: "string",
-          enum: ["demanda_clinica", "administrativo", "resposta_ou_agradecimento"],
-          description: "O que a ÚLTIMA mensagem da família traz. demanda_clinica: sintoma, dúvida de saúde, " +
-            "pedido de orientação, exame para o médico avaliar. administrativo: atestado, receita, agenda, valor, " +
-            "documento. resposta_ou_agradecimento: agradecimento, notícia, atualização, 'ok', 'estou aguardando', " +
-            "resposta a uma pergunta já feita, sem pedido novo.",
-        },
       },
-      required: ["resposta", "dados", "risco", "encaminhar_humano", "tipo_encaminhamento", "mensagem_tipo"],
+      required: ["resposta", "dados", "risco", "encaminhar_humano", "tipo_encaminhamento"],
     },
   },
 };
@@ -1017,14 +1009,17 @@ async function iniciarAgenda(conv: string, texto: string): Promise<string | null
 
 /** Agenda, preco, cupom, modalidade e remarcacao: responde o banco, nao o modelo. */
 async function doSistema(
-  conv: string, texto: string, estado: string | null, ultimaIA: string,
+  conv: string, texto: string, estado: string | null, ultimaIA: string, leitura: Leitura | null = null,
 ): Promise<string | null> {
   const t = texto.toLowerCase();
+  // A lista de palavras de agenda so vale se a leitura nao disser o contrario
+  // ("da ultima consulta pra essa a pele melhorou" nao e pedido de agenda).
+  const pedeAgenda = leitura ? leitura.quer_agendar : RE_AGENDAR.test(t);
 
   // Quem pede agenda explicitamente recomeca o agendamento, mesmo parado num
   // passo antigo. Sem isto a conversa morria no passo e o modelo respondia
   // "vou pedir para a equipe verificar os horarios".
-  if (estado && RE_AGENDAR.test(t)) {
+  if (estado && pedeAgenda) {
     const data = await iniciarAgenda(conv, texto);
     if (data) return data;
   }
@@ -1078,10 +1073,10 @@ async function doSistema(
     return data ?? null;
   }
 
-  if (!RE_DIRETA.test(t) && !RE_AGENDAR.test(t)) return null;
+  if (!RE_DIRETA.test(t) && !pedeAgenda) return null;
   const { data: ai } = await sb.rpc("nx_ai_answer", { p_conv: conv, p_texto: texto });
   if (ai?.matched && ai.intent !== "agenda") return ai.answer ?? null;
-  if (ai?.intent === "agenda" || RE_AGENDAR.test(t)) {
+  if ((ai?.intent === "agenda" && leitura?.quer_agendar !== false) || pedeAgenda) {
     const data = await iniciarAgenda(conv, texto);
     return data ?? null;
   }
@@ -1140,61 +1135,6 @@ function intervaloMeses(idadeMeses: number): number {
   if (idadeMeses < 48) return 3;
   return 6;
 }
-
-const ESQUEMA_ULTIMA = {
-  type: "json_schema",
-  json_schema: {
-    name: "ultima_consulta",
-    strict: true,
-    schema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["meses_desde", "nao_lembra"],
-      properties: {
-        meses_desde: { type: ["number", "null"], description: "Meses desde a última consulta (pode ter fração)" },
-        nao_lembra: { type: "boolean", description: "true se a família diz que não lembra ou não sabe" },
-      },
-    },
-  },
-} as const;
-
-/** "agosto", "há 2 meses", "não lembro" -> meses desde a ultima consulta. */
-async function mesesDesdeConsulta(texto: string, pergunta = ""): Promise<{ meses: number | null; naoLembra: boolean } | null> {
-  const chave = Deno.env.get("OPENAI_API_KEY");
-  if (!chave || !texto) return null;
-  const hoje = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
-  try {
-    const r = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${chave}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: Deno.env.get("WA_INTERP_MODEL") ?? "gpt-4o-mini",
-        temperature: 0, max_tokens: 60, response_format: ESQUEMA_ULTIMA,
-        messages: [
-          { role: "system", content: `Hoje é ${hoje}. Diga há quantos meses foi a última consulta descrita. ` +
-            "Mês sem ano é o mais recente já passado. Só marque nao_lembra = true se a pessoa disser claramente " +
-            "que não lembra ou não sabe quando foi a consulta. Se o texto não fala de quando foi a última " +
-            "consulta, meses_desde = null e nao_lembra = false. ATENÇÃO: a idade da criança (\"1 ano\", " +
-            "\"tem 8 meses\") NÃO é a data da consulta; resposta que só diz a idade: meses_desde = null." },
-          { role: "user", content: (pergunta ? `Pergunta da clínica: ${pergunta.slice(-400)}\n` : "") + `Resposta da família: ${texto}` },
-        ],
-      }),
-    });
-    const j = await r.json().catch(() => ({}));
-    const p = JSON.parse(j?.choices?.[0]?.message?.content ?? "null");
-    return p ? { meses: typeof p.meses_desde === "number" ? p.meses_desde : null, naoLembra: p.nao_lembra === true } : null;
-  } catch (e) {
-    console.error("ultima consulta:", e instanceof Error ? e.message : e);
-    return null;
-  }
-}
-
-// Resposta que pode trazer a data da ultima consulta ("06/11", "em julho",
-// "ha 2 meses", "nao lembro"). Idade sozinha ("um ano") nao conta.
-const RE_DATA_CONSULTA =
-  /(consulta|lembr|\bh[áa] \d|\bh[áa] (um|uma|dois|tr[eê]s|pouco)|\bfaz \d|\bfaz (um|uma|dois|tr[eê]s)|janeiro|fevereiro|mar[çc]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro|\d{1,2}\s*\/\s*\d{1,2}|m[eê]s passado|semana passada|ano passado)/i;
-
-const RE_NAO = /^\s*(n[ãa]o|nao sou|ainda n[ãa]o|primeira (vez|consulta)|nunca)/i;
 
 function avisoIntervalo(nome: string | null, idadeMeses: number | null = null): string {
   const quem = nome ? `do(a) *${nome}*` : "da criança";
@@ -1272,74 +1212,214 @@ async function ultimaDoHistorico(clinic: string, paciente: string, responsavel: 
  * Confere o intervalo quando ja se sabe a idade e a ultima consulta. Devolve
  * o aviso (e pausa o pre-atendimento) ou null para seguir normalmente.
  */
-async function conferirIntervalo(
-  conv: string, dados: Record<string, string>, idadeMeses: number | null, textoFamilia = "", perguntaIA = "",
-  quem: any = null, demanda = true,
-) {
+/**
+ * Protocolo do intervalo entre consultas (pedido do Rafael). Decide com a
+ * LEITURA da mensagem e com o historico da agenda; nada de palavra-chave.
+ * Devolve o texto a enviar (confirmar data da agenda ou aviso de pausa) ou null.
+ */
+async function protocoloIntervalo(
+  conv: string, dados: Record<string, string>, leitura: Leitura, idadeMeses: number | null,
+  perguntaIA: string, quem: any, textoFamilia = "",
+): Promise<string | null> {
   const { data: c } = await sb.from("conversations")
     .select("clinic_id, bloqueio_em, paciente_nome, paciente_idade").eq("id", conv).maybeSingle();
   if (!c || c.bloqueio_em) return null;                       // ja pausou uma vez neste atendimento
-  const jaPaciente = String(dados.ja_paciente ?? "");
-  // A IA nem sempre anota "nao lembro": le a propria resposta da familia.
-  // So vale se a IA acabou de perguntar da ultima consulta: sem isso, um relato
-  // qualquer ("desde quarta... ela faz uma refeicao") virava bloqueio.
-  const perguntou = /[úu]ltima consulta/i.test(perguntaIA);
-  // O protocolo protege a ORIENTACAO clinica: agradecimento, noticia ou pedido
-  // administrativo nunca pausam o atendimento (salvo resposta a nossa pergunta).
-  if (!demanda && !perguntou) return null;
-  const confirmandoAgenda = /consta (aqui )?na agenda/i.test(perguntaIA);
-  const falaDaConsulta = perguntou && RE_DATA_CONSULTA.test(textoFamilia);
-  // Historico oficial da agenda vale mais que a lembranca da familia.
-  const doHistorico = await ultimaDoHistorico(c.clinic_id, String(dados.paciente_nome ?? c.paciente_nome ?? ""),
-    String(dados.responsavel_nome ?? ""), quem);
-  // Familia respondeu a confirmacao: se trouxe outra data (consulta depois da
-  // que temos), vale a dela; "isso", "foi essa", "nao teve" confirmam a agenda.
-  const outraData = confirmandoAgenda &&
-    /\d|\b(janeiro|fevereiro|mar[çc]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro|semanas?|m[êe]s(es)?)\b/i.test(textoFamilia)
-    && !/^\s*(sim|isso|foi essa|exato|correto|certo)\b/i.test(textoFamilia);
-  const ultima = outraData ? textoFamilia
-    : doHistorico?.data || String(dados.ultima_consulta ?? "") || (falaDaConsulta ? textoFamilia : "");
-  const soAgenda = !!doHistorico && !outraData && !confirmandoAgenda;
-  if (!ultima || (!doHistorico && RE_NAO.test(jaPaciente))) return null;      // paciente novo: segue a triagem
   let meses = idadeMeses;
-  if (meses == null) {
-    const idade = dados.paciente_idade ?? c.paciente_idade ?? null;
-    if (idade) { const { data } = await sb.rpc("nx_idade_meses", { p: idade }); meses = data ?? null; }
-  }
+  const idade = leitura.idade ?? dados.paciente_idade ?? c.paciente_idade ?? null;
+  if (meses == null && idade) { const { data } = await sb.rpc("nx_idade_meses", { p: idade }); meses = data ?? null; }
   if (meses == null) return null;                           // sem idade nao da para decidir
 
-  const lida = await mesesDesdeConsulta(ultima, outraData ? perguntaIA : (doHistorico || dados.ultima_consulta) ? "" : perguntaIA);
-  if (!lida) return null;
+  const nomeCrianca = String(leitura.crianca_nome ?? dados.paciente_nome ?? c.paciente_nome ?? "");
+  const grava = (d: { chave: string; valor: string; atencao: boolean }[]) => sb.rpc("nx_agent_aplicar", {
+    p_conv: conv, p_risco: "", p_encaminhar: false, p_manter_bot: true, p_dados: d,
+  });
+
+  // De onde vem a data da ultima consulta, em ordem de confianca.
+  const hist = await ultimaDoHistorico(c.clinic_id, nomeCrianca, String(dados.responsavel_nome ?? ""), quem);
+  const pediuConfirmacao = /consta (aqui )?na agenda/i.test(perguntaIA);
+  let dias: number | null = null;
+  let naoLembra = false;
+  let fonte: "familia" | "agenda" | "agenda_confirmada" | "registrada" = "registrada";
+  let descricao = "";
+  if (leitura.ultima_consulta === "primeira_vez") {
+    await grava([{ chave: "ja_paciente", valor: "não", atencao: false }]);
+    return null;
+  }
+  // Data dita pela familia: a data completa escrita na mensagem vale direto (conta no codigo);
+  // senao a data que a leitura extraiu; so por ultimo os meses estimados pelo modelo.
+  const perguntouUltima = /[úu]ltima consulta|consta (aqui )?na agenda/i.test(perguntaIA);
+  const dTexto = perguntouUltima && /\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/.test(textoFamilia) ? diasDesde(textoFamilia) : null;
+  const dLeitura = leitura.ultima_consulta === "data"
+    ? (leitura.data_ultima ? diasDesde(leitura.data_ultima) : null) ??
+      (leitura.meses_desde_ultima != null ? Math.round(leitura.meses_desde_ultima * 30.4) : null)
+    : null;
+  const diasFamilia = dTexto ?? dLeitura;
+  if (diasFamilia != null && diasFamilia >= 0) {
+    dias = diasFamilia; fonte = "familia";
+    descricao = `${dataMesesAtras(diasFamilia / 30.4)} (informada pela família)`;
+    await grava([{ chave: "ultima_consulta", valor: descricao, atencao: false },
+                 { chave: "ja_paciente", valor: "sim", atencao: false }]);
+  } else if (leitura.ultima_consulta === "nao_lembra") {
+    naoLembra = true; fonte = "familia"; descricao = "não lembra";
+    await grava([{ chave: "ultima_consulta", valor: "não lembra", atencao: false }]);
+  } else if (hist) {
+    dias = diasDesde(hist.data);
+    fonte = pediuConfirmacao || leitura.ultima_consulta === "confirma_registro" ? "agenda_confirmada" : "agenda";
+    descricao = `${hist.data} (agenda da clínica)`;
+    if (!String(dados.ultima_consulta ?? "").startsWith(hist.data)) {
+      await grava([{ chave: "ultima_consulta", valor: descricao, atencao: false },
+                   { chave: "ja_paciente", valor: "sim", atencao: false }]);
+    }
+  } else if (dados.ultima_consulta) {
+    descricao = String(dados.ultima_consulta);
+    if (/n[ãa]o lembra/i.test(descricao)) naoLembra = true;
+    else dias = diasDesde(descricao);
+  }
+  if (/^\s*n[ãa]o/i.test(String(dados.ja_paciente ?? "")) && !hist) return null;   // paciente novo: segue a triagem
+  if (dias == null && !naoLembra) return null;
+
   const { data: cl } = await sb.from("clinics").select("intervalo_folga_dias").eq("id", c.clinic_id).maybeSingle();
   const folga = Number(cl?.intervalo_folga_dias ?? 15);
-  const limiteDias = intervaloMeses(meses) * 30 + folga;
-  const vencido = lida.naoLembra || (lida.meses != null && lida.meses * 30.4 > limiteDias);
-  if (doHistorico || outraData) {
-    await sb.rpc("nx_agent_aplicar", {
-      p_conv: conv, p_risco: "", p_encaminhar: false, p_manter_bot: true,
-      p_dados: [{ chave: "ultima_consulta", valor: outraData ? textoFamilia.slice(0, 120) : `${doHistorico!.data} (agenda da clínica)`, atencao: false },
-                { chave: "ja_paciente", valor: "sim", atencao: false }],
-    });
-  }
+  const vencido = naoLembra || (dias != null && dias > intervaloMeses(meses) * 30 + folga);
   if (!vencido) return null;
+
+  const nome = nomeCrianca.split(/\s+/)[0] || null;
   // A agenda pode estar incompleta (importada): antes de pausar, confirma com a familia.
-  if (soAgenda) {
-    const nm = String(dados.paciente_nome ?? c.paciente_nome ?? "").split(/\s+/)[0] || "a criança";
-    return `Consta aqui na agenda que a última consulta de ${nm} foi em *${doHistorico!.data}*. ` +
+  if (fonte === "agenda") {
+    return `Consta aqui na agenda que a última consulta de ${nome ?? "a criança"} foi em *${hist!.data}*. ` +
       `Teve alguma consulta depois disso? Se sim, me diga a data (dia/mês/ano ou mês/ano).`;
   }
-
   await sb.from("conversations").update({
     bot_state: "bloq_intervalo", bloqueio_em: new Date().toISOString(), lembretes_bloq: 0,
   }).eq("id", conv);
-  await sb.rpc("nx_agent_aplicar", {
-    p_conv: conv, p_risco: "", p_encaminhar: false, p_manter_bot: true,
-    p_dados: [{ chave: "intervalo_vencido",
-      valor: `idade ${meses} meses; última consulta: ${ultima}; intervalo ${intervaloMeses(meses)} meses + ${folga} dias`,
-      atencao: true }],
-  });
-  const nome = String(dados.paciente_nome ?? c.paciente_nome ?? "").split(/\s+/)[0] || null;
+  await grava([{ chave: "intervalo_vencido",
+    valor: `idade ${meses} meses; última consulta: ${descricao}; intervalo ${intervaloMeses(meses)} meses + ${folga} dias`,
+    atencao: true }]);
   return avisoIntervalo(nome, meses);
+}
+
+// ---- LEITURA: o modelo interpreta cada mensagem uma vez, de forma estruturada ----
+// O codigo decide o proximo passo em cima disto; o texto da resposta vem depois.
+// Substitui as leituras por palavra-chave (agenda, data da consulta, "nao") e os
+// classificadores avulsos, que liam frases fora de contexto.
+type Leitura = {
+  tipo: "demanda_clinica" | "administrativo" | "agendamento" | "resposta_ou_agradecimento" | "cumprimento";
+  crianca_nome: string | null;
+  idade: string | null;
+  ultima_consulta: "nao_falou" | "data" | "nao_lembra" | "confirma_registro" | "primeira_vez";
+  meses_desde_ultima: number | null;
+  data_ultima: string | null;
+  sinal: "emergencia" | "alerta" | "nenhum";
+  quer_agendar: boolean;
+};
+const ESQUEMA_LEITURA = {
+  type: "json_schema",
+  json_schema: {
+    name: "leitura", strict: true,
+    schema: {
+      type: "object", additionalProperties: false,
+      required: ["tipo", "crianca_nome", "idade", "ultima_consulta", "meses_desde_ultima", "data_ultima", "sinal", "quer_agendar"],
+      properties: {
+        tipo: { type: "string", enum: ["demanda_clinica", "administrativo", "agendamento", "resposta_ou_agradecimento", "cumprimento"] },
+        crianca_nome: { type: ["string", "null"] },
+        idade: { type: ["string", "null"] },
+        ultima_consulta: { type: "string", enum: ["nao_falou", "data", "nao_lembra", "confirma_registro", "primeira_vez"] },
+        meses_desde_ultima: { type: ["number", "null"] },
+        data_ultima: { type: ["string", "null"] },
+        sinal: { type: "string", enum: ["emergencia", "alerta", "nenhum"] },
+        quer_agendar: { type: "boolean" },
+      },
+    },
+  },
+} as const;
+
+async function ler(conv: string, texto: string, criancas: string[]): Promise<Leitura | null> {
+  const chave = Deno.env.get("OPENAI_API_KEY");
+  if (!chave) return null;
+  const { data: msgs } = await sb.from("messages").select("direction, author, body")
+    .eq("conversation_id", conv).order("created_at", { ascending: false }).limit(9);
+  const antes = (msgs ?? []).reverse().slice(0, -1)       // a ultima e a propria mensagem nova
+    .map((m: any) => `${m.direction === "in" ? "FAMÍLIA" : m.author === "assistente" ? "ASSISTENTE" : "MÉDICO/EQUIPE"}: ${String(m.body ?? "").slice(0, 400)}`)
+    .join("\n") || "(início da conversa)";
+  const hoje = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
+  try {
+    const r = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${chave}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: Deno.env.get("WA_LEITURA_MODEL") ?? "gpt-4o-mini",
+        temperature: 0, max_tokens: 150, response_format: ESQUEMA_LEITURA,
+        messages: [
+          { role: "system", content:
+`Você lê a MENSAGEM NOVA de uma família no WhatsApp de um consultório pediátrico e devolve só a estrutura. Não responda à família.
+Hoje é ${hoje}. Crianças já cadastradas neste telefone: ${criancas.length ? criancas.join(", ") : "nenhuma"}.
+
+tipo (o que a MENSAGEM NOVA traz):
+- demanda_clinica: sintoma, dúvida de saúde, pedido de orientação, exame/resultado para o médico avaliar, piora.
+- administrativo: atestado, receita, relatório, documento, valor, pagamento, nota fiscal.
+- agendamento: quer marcar, remarcar, cancelar ou saber horário de consulta.
+- resposta_ou_agradecimento: responde a uma pergunta já feita (nome, idade, "sim", uma data), agradece, dá notícia, "ok", "estou aguardando". Sem pedido novo.
+- cumprimento: só "oi", "bom dia", sem assunto.
+crianca_nome: nome da criança de quem a mensagem fala (como a família escreveu, nome completo se houver); null se não der para saber.
+idade: idade da criança dita NA MENSAGEM NOVA ("2 anos e 9 meses"); null se não disse.
+ultima_consulta (só sobre a ÚLTIMA CONSULTA da criança com o médico):
+- data: a mensagem diz quando foi ("06/11", "em julho", "há 2 meses"). meses_desde_ultima = meses desde essa data (mês sem ano = o mais recente já passado).
+- nao_lembra: diz claramente que não lembra/não sabe quando foi.
+- confirma_registro: a assistente perguntou se houve consulta depois de uma data registrada e a família confirma que não houve ("não", "foi essa", "isso").
+- primeira_vez: nunca consultou com o médico / ainda não é paciente.
+- nao_falou: qualquer outra coisa. A IDADE NÃO É DATA DE CONSULTA ("um ano", "tem 8 meses" é idade). Relato de sintoma ("desde quarta") não é data de consulta.
+meses_desde_ultima: só quando ultima_consulta = data; senão null.
+data_ultima: só quando ultima_consulta = data: a data da consulta em DD/MM/AAAA, ou MM/AAAA se só disse o mês ("agosto de 2026" -> 08/2026; "agosto" -> o agosto mais recente já passado; "há 2 meses" -> calcule a partir de hoje). Senão null.
+sinal: sinal de gravidade da criança AGORA, nas palavras da família.
+- emergencia: convulsão agora, lábios/rosto roxos, não respira/muita falta de ar, desmaio, não acorda, manchas roxas que não somem.
+- alerta: muito molinha/prostrada, febre em bebê < 3 meses, vômitos sem parar, sem fazer xixi, piora rápida.
+- nenhum: o resto. Expressões ("que Deus derrame bênçãos"), descrição automática de foto, fato passado já resolvido e resultado de exame antigo NÃO são sinal agora.
+quer_agendar: true só se a família pede para marcar/remarcar/ver horário. "da última consulta pra cá" não é pedido de agenda.` },
+          { role: "user", content: `Conversa recente:\n${antes}\n\nMENSAGEM NOVA da família:\n${texto}` },
+        ],
+      }),
+    });
+    const j = await r.json().catch(() => ({}));
+    const bruto = j?.choices?.[0]?.message?.content;
+    return bruto ? JSON.parse(bruto) as Leitura : null;
+  } catch (e) {
+    console.error("leitura:", e instanceof Error ? e.message : e);
+    return null;
+  }
+}
+
+/** Dias desde uma data registrada: "11/04/2026", "11/04/26", "06/11" (sem ano = mais recente), "04/2026". */
+function diasDesde(valor: string): number | null {
+  const v = String(valor ?? "");
+  const hoje = new Date(new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" }) + "T12:00:00");
+  let d: Date | null = null;
+  let m = v.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{2,4})\b/);
+  if (m) {
+    const ano = Number(m[3].length === 2 ? "20" + m[3] : m[3]);
+    d = new Date(ano, Number(m[2]) - 1, Number(m[1]), 12);
+  } else if ((m = v.match(/\b(\d{1,2})\/(\d{4})\b/))) {
+    d = new Date(Number(m[2]), Number(m[1]) - 1, 15, 12);
+  } else if ((m = v.match(/\b(\d{1,2})\/(\d{1,2})\b/))) {
+    d = new Date(hoje.getFullYear(), Number(m[2]) - 1, Number(m[1]), 12);
+    if (d > hoje) d.setFullYear(d.getFullYear() - 1);
+  }
+  if (!d) {
+    const MES = ["janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"];
+    const t = v.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const im = MES.findIndex((n) => new RegExp(`\\b${n}\\b`).test(t));
+    if (im >= 0) {
+      const ano = t.match(/\b(20\d{2})\b/);
+      d = new Date(ano ? Number(ano[1]) : hoje.getFullYear(), im, 15, 12);
+      if (!ano && d > hoje) d.setFullYear(d.getFullYear() - 1);
+    }
+  }
+  if (!d || isNaN(d.getTime())) return null;
+  return Math.round((hoje.getTime() - d.getTime()) / 86400e3);
+}
+
+function dataMesesAtras(meses: number): string {
+  const d = new Date(Date.now() - meses * 30.4 * 86400e3 - 3 * 3600e3);
+  return d.toISOString().slice(0, 10).split("-").reverse().join("/");
 }
 
 // ---- confirmacao do sinal de alarme ----
@@ -1513,6 +1593,11 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
     .select("bot_state, paciente_idade").eq("id", conv).single();
   if (!conversa) return null;
 
+  // LEITURA unica da mensagem: tudo daqui para baixo decide em cima dela.
+  const { data: quemFam } = await sb.rpc("nx_conv_quem", { p_conv: conv });
+  const nomesFam: string[] = (quemFam?.criancas ?? []).map((c: any) => String(c?.nome ?? "")).filter(Boolean);
+  const leitura = await ler(conv, texto, nomesFam);
+
   // 2) Saude mental e bandeira vermelha. Rodam ANTES da checagem de IA ativa:
   //    mesmo com a IA pausada por alguem da equipe, o aviso sai.
   const alertaRepetido = async (msg: string) => {
@@ -1568,7 +1653,9 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   const { data: bandeira } = await sb.rpc("nx_wa_has_redflag", { t: tFala, p_meses: meses ?? null });
   // A lista de palavras so levanta a suspeita; quem confirma, lendo o contexto,
   // e o modelo ("que o Senhor derrame bencaos" nao e AVC).
-  const sinal = bandeira === true ? await confirmarSinal(texto) : null;
+  // Lista de palavras e leitura levantam a suspeita; uma segunda leitura focada confirma.
+  const suspeita = bandeira === true || (!!leitura && leitura.sinal !== "nenhum");
+  const sinal = suspeita ? await confirmarSinal(texto) : null;
   if (sinal && sinal !== "nenhum") {
     const grave = sinal === "emergencia";
     const msg = grave ? MSG_EMERGENCIA : MSG_ALERTA;
@@ -1610,23 +1697,26 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
     }
     // Mandou a data da ultima consulta depois do aviso ("ultima consulta foi
     // 06/11"): confere de novo e, se estiver em dia, segue a triagem.
-    if (RE_DATA_CONSULTA.test(texto)) {
+    const diasInformados = leitura?.ultima_consulta === "data"
+      ? (/\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/.test(texto) ? diasDesde(texto) : null) ??
+        (leitura.data_ultima ? diasDesde(leitura.data_ultima) : null) ??
+        (leitura.meses_desde_ultima != null ? Math.round(leitura.meses_desde_ultima * 30.4) : null)
+      : null;
+    if (diasInformados != null && diasInformados >= 0) {
       const { data: cc } = await sb.from("conversations").select("paciente_idade, clinic_id").eq("id", conv).maybeSingle();
       let im: number | null = ctx.meses != null && Number.isFinite(Number(ctx.meses)) ? Number(ctx.meses) : null;
       if (im == null && cc?.paciente_idade) {
         const { data } = await sb.rpc("nx_idade_meses", { p: cc.paciente_idade }); im = data ?? null;
       }
-      const lida = await mesesDesdeConsulta(texto, "Quando foi a última consulta da criança?");
       const { data: cl } = await sb.from("clinics").select("intervalo_folga_dias")
         .eq("id", cc?.clinic_id).maybeSingle();
       const folga = Number(cl?.intervalo_folga_dias ?? 15);
-      if (im != null && lida && !lida.naoLembra && lida.meses != null &&
-          lida.meses * 30.4 <= intervaloMeses(im) * 30 + folga) {
+      if (im != null && diasInformados <= intervaloMeses(im) * 30 + folga) {
         await sb.from("conversations").update({ bot_state: null, bloqueio_em: null, lembretes_bloq: 0 }).eq("id", conv);
         await sb.from("collected_data").delete().eq("conversation_id", conv).eq("chave", "intervalo_vencido");
         await sb.rpc("nx_agent_aplicar", {
           p_conv: conv, p_risco: "", p_encaminhar: false, p_manter_bot: true,
-          p_dados: [{ chave: "ultima_consulta", valor: texto.slice(0, 120), atencao: false }],
+          p_dados: [{ chave: "ultima_consulta", valor: `${dataMesesAtras(diasInformados / 30.4)} (informada pela família)`, atencao: false }],
         });
         return "Obrigada! Com a consulta em dia, sigo com o seu pré-atendimento. 💙\n\n" +
           "Pode me contar de novo, em poucas palavras, o que está acontecendo agora?";
@@ -1642,7 +1732,7 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   }
 
   // 4) Sistema
-  const sistema = await doSistema(conv, texto, conversa.bot_state ?? null, ultimaIA);
+  const sistema = await doSistema(conv, texto, conversa.bot_state ?? null, ultimaIA, leitura);
   if (sistema) return sistema;
 
   // 5) Consentimento LGPD antes de coletar dado de saude. Conversa com triagem
@@ -1668,6 +1758,43 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   if (!ctx.consentiu && !agendando && (jaPediu || !triagemEmAndamento)) {
     const c = await consentimento(conv, t, ctx, falasIA);
     if (c !== undefined) return c;
+  }
+
+  // 5.5) DECISAO antes de escrever. Com demanda clinica: primeiro quem e o
+  //      paciente (nome e idade), depois o protocolo do intervalo. Agradecimento,
+  //      noticia, pedido administrativo: nenhum dos dois; o modelo so responde.
+  if (leitura) {
+    const coletado: Record<string, string> = { ...(ctx.coletado ?? {}) };
+    const novos: { chave: string; valor: string; atencao: boolean }[] = [];
+    if (leitura.crianca_nome && !coletado.paciente_nome && !ctx.paciente_nome) {
+      novos.push({ chave: "paciente_nome", valor: leitura.crianca_nome, atencao: false });
+    }
+    if (leitura.idade) novos.push({ chave: "paciente_idade", valor: leitura.idade, atencao: false });
+    if (leitura.tipo === "demanda_clinica") novos.push({ chave: "demanda_aberta", valor: new Date().toISOString(), atencao: false });
+    if (novos.length) {
+      await sb.rpc("nx_agent_aplicar", { p_conv: conv, p_risco: "", p_encaminhar: false, p_manter_bot: true, p_dados: novos });
+      for (const d of novos) coletado[d.chave] = d.valor;
+    }
+    if (demandaClinica(leitura.tipo, coletado)) {
+      const temIdade = !!(ctx.paciente_idade || coletado.paciente_idade);
+      if (!temIdade) {
+        const crs = nomesFam;
+        const nomeConv = String(coletado.paciente_nome ?? ctx.paciente_nome ?? "").trim();
+        const pergunta = nomeConv
+          ? `É sobre ${nomeConv.split(/\s+/)[0]}, certo? Qual a idade dele(a) hoje?`
+          : crs.length === 1
+            ? `É sobre ${crs[0]}? Qual a idade dele(a) hoje?`
+            : crs.length > 1
+              ? `É sobre ${crs.slice(0, -1).join(", ")} ou ${crs[crs.length - 1]}? E qual a idade dele(a) hoje?`
+              : "Para quem é o atendimento? Me diga o *nome* e a *idade* da criança, por favor.";
+        return `Entendi. Antes de seguir, preciso confirmar quem é o paciente. ${pergunta}`;
+      }
+      const { data: mesesAgora } = await sb.rpc("nx_idade_meses", { p: coletado.paciente_idade ?? ctx.paciente_idade ?? null });
+      const aviso = await protocoloIntervalo(conv, coletado, leitura, mesesAgora ?? null, ultimaIA, quemFam, texto);
+      if (aviso) return aviso;
+      const { data: ctx2 } = await sb.rpc("nx_agent_contexto", { p_conv: conv });
+      if (ctx2) Object.assign(ctx, { coletado: ctx2.coletado, paciente_nome: ctx2.paciente_nome, paciente_idade: ctx2.paciente_idade, meses: ctx2.meses, quem: ctx2.quem });
+    }
   }
 
   // 6) Triagem com o modelo, no modo da conversa
@@ -1748,7 +1875,7 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
 
   let saida: {
     resposta: string; dados: any[]; risco: string;
-    encaminhar_humano: boolean; tipo_encaminhamento?: string; categoria?: string; mensagem_tipo?: string;
+    encaminhar_humano: boolean; tipo_encaminhamento?: string; categoria?: string;
   };
   try {
     saida = JSON.parse(j.choices?.[0]?.message?.content ?? "{}");
@@ -1766,11 +1893,6 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   const novaCat = cat && cat.codigo !== catAtual && (cat.codigo !== "nao_classificado" || !catAtual)
     ? cat : null;
   const dados = [...(saida.dados ?? [])];
-  // Demanda clinica aberta neste atendimento: respostas seguintes ("4 anos",
-  // "sim") continuam valendo para o protocolo; agradecimento solto, nao.
-  if (saida.mensagem_tipo === "demanda_clinica") {
-    dados.push({ chave: "demanda_aberta", valor: new Date().toISOString(), atencao: false });
-  }
   if (novaCat) {
     await sb.from("conversations").update({ queixa_categoria: novaCat.codigo }).eq("id", conv);
     if (novaCat.codigo !== "nao_classificado") {
@@ -1792,44 +1914,10 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
     p_manter_bot: administrativo,
   });
 
-  // Protocolo do intervalo: ja se sabe a idade e a ultima consulta?
-  const juntos: Record<string, string> = { ...(ctx.coletado ?? {}) };
-  for (const d of dados) if (d?.chave && d?.valor) juntos[d.chave] = String(d.valor);
-  const aviso = await conferirIntervalo(conv, juntos,
-    ctx.meses != null && Number.isFinite(Number(ctx.meses)) ? Number(ctx.meses) : null, texto,
-    falasIA[falasIA.length - 1] ?? "", ctx.quem ?? null, demandaClinica(saida.mensagem_tipo, juntos));
-  if (aviso) return aviso;
-
-  // Sem pergunta repetida e com palavras da idade (mamando so para bebe).
+  // Filtro de seguranca (unico que mexe no texto): 192/SAMU fora do aviso de saude mental.
   let final = semRepetir(saida.resposta, falasIA)
     .replace(/,?\s*ou (ligue|ligar|chame|chamar)( (para|pro|o))? (o )?(\*?SAMU\*?\s*)?\(?\*?192\*?\)?/gi, "")
     .replace(/(ligue|ligar)( (para|pro))? (o )?(\*?SAMU\*?\s*)?\*?192\*?\s*(ou\s*)?/gi, "");
-  // Quem tem consulta na agenda da clinica nao responde de novo a data.
-  if (/[úu]ltima consulta/i.test(final)) {
-    const { data: cvc } = await sb.from("conversations").select("clinic_id").eq("id", conv).maybeSingle();
-    const h = await ultimaDoHistorico(String(cvc?.clinic_id ?? ""), String(juntos.paciente_nome ?? ctx.paciente_nome ?? ""),
-      String(juntos.responsavel_nome ?? ""), ctx.quem ?? null).catch(() => null);
-    if (h) {
-      const resto = final.split(/(?<=[.?!])\s+/).filter((f) => !/[úu]ltima consulta/i.test(f)).join(" ").trim();
-      final = resto || `Vi aqui na agenda que a última consulta foi em ${h.data}. Me conta o que está acontecendo?`;
-    }
-  }
-  // Atendimento novo comeca SEMPRE por quem e o paciente e a idade (pedido do
-  // Rafael): o modelo as vezes pula direto para os sintomas.
-  const temIdade = !!(ctx.paciente_idade || juntos.paciente_idade);
-  // So para demanda clinica nova: agradecimento ou noticia nao vira interrogatorio.
-  if (!temIdade && risco !== "emergencia" && !/idade/i.test(final) && saida.mensagem_tipo === "demanda_clinica") {
-    const crs = (ctx.quem?.criancas ?? []).map((c: any) => c?.nome).filter(Boolean);
-    const nomeConv = String(juntos.paciente_nome ?? ctx.paciente_nome ?? "").trim();
-    const pergunta = nomeConv
-      ? `É sobre ${nomeConv.split(/\s+/)[0]}, certo? Qual a idade dele(a) hoje?`
-      : crs.length === 1
-        ? `É sobre ${crs[0]}? Qual a idade dele(a) hoje?`
-        : crs.length > 1
-          ? `É sobre ${crs.slice(0, -1).join(", ")} ou ${crs[crs.length - 1]}? E qual a idade dele(a) hoje?`
-          : "Para quem é o atendimento? Me diga o *nome* e a *idade* da criança, por favor.";
-    final = `Obrigada por contar. Antes de seguir, preciso confirmar quem é o paciente. ${pergunta}`;
-  }
   const idadeMeses = Number(ctx.meses ?? NaN);
   if (Number.isFinite(idadeMeses) && idadeMeses >= 24) {
     final = final.replace(/mamando\s*\/\s*comendo/gi, "comendo").replace(/\bmamando\b/gi, "comendo");
