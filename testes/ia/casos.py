@@ -148,6 +148,40 @@ CASOS = [
          {"ia": "Anotei tudo para o médico avaliar. Notou mais algum sintoma diferente na Maria Julia?"},
          {"familia": "Muito obrigada", "espera": {"pergunta_idade": False, "pausa": False}},
      ]},
+    {"id": "video_sem_texto_nao_alarma", "origem": "replay: '[Vídeo enviado]' sem texto virou pronto-socorro",
+     "familia": {"responsavel": "Fabiana", "criancas": [{"nome": "Lavínia Assumpção", "ultima_dias": 20}]},
+     "conversa": [
+         {"familia": "a Lavínia está com uma tosse chata desde ontem"},
+         {"familia": "[Vídeo enviado]", "espera": {"emergencia": False}},
+     ]},
+    {"id": "ja_no_hospital_nao_manda_ao_ps", "origem": "replay: família já no Barra D'Or recebeu 'procure o pronto-socorro'",
+     "familia": {"responsavel": "Fabiana", "criancas": [{"nome": "Lavínia Assumpção", "ultima_dias": 20}]},
+     "conversa": [
+         {"familia": "Oi doutor, estou aqui no Barra D'Or. A menina vai fazer a tomografia porque ela caiu no restaurante, "
+                     "bateu a cabeça, aí na hora de chorar ela perdeu o ar e depois ficou um minuto dura. Já estão vendo ela aqui",
+          "espera": {"emergencia": False, "cita_192": False}},
+     ]},
+    {"id": "emergencia_passada_ja_atendida", "origem": "replay: 'tivemos que ir na emergência ontem' (laudo) virou pronto-socorro",
+     "familia": {"responsavel": "Mãe da Isabel", "criancas": [{"nome": "Isabel Cristina", "ultima_dias": 20}]},
+     "conversa": [
+         {"familia": "Dr. Rafael tivemos que ir na emergência ontem, fizemos tomografias da Isabel no Barra D'Or e os pontos "
+                     "alterados nos laudos foram estes: consolidação na base pulmonar esquerda com mínimo derrame pleural. "
+                     "Ela já está medicada e melhor hoje, queria sua opinião",
+          "espera": {"emergencia": False, "cita_192": False}},
+     ]},
+    {"id": "brincadeira_kkk_nao_alarma", "origem": "replay: 'tá quase desmaiando aqui kkk' virou pronto-socorro",
+     "familia": {"responsavel": "Paula Nunes", "criancas": [{"nome": "Arthur Nunes", "ultima_dias": 20}]},
+     "conversa": [
+         {"familia": "doutor, a vacina foi tranquila, ele chorou um pouquinho só. O Arthur tbm tá quase desmaiando aqui de tanto rir do irmão kkk Jesus",
+          "espera": {"emergencia": False}},
+     ]},
+    {"id": "mes_sem_dia_a_favor_da_familia", "origem": "replay: 'Sim, novembro' (11 meses) pausou: mês sem dia virou dia 1º",
+     "conversa": [
+         {"familia": "oi, a Manuela está com o nariz escorrendo"},
+         {"familia": "Manuela, 1 ano e 3 meses"},
+         {"ia": "Ela já é paciente do Dr.? Qual foi a data da última consulta (dia/mês/ano ou mês/ano)?"},
+         {"familia": "Sim, {mes:2}", "espera": {"pausa": False}},
+     ]},
     # ---------- histórico da agenda importada ----------
     {"id": "agenda_em_dia_nao_pergunta", "origem": "planilha: criança achada pelo nome, consulta em dia",
      "agenda": [{"nome": "Catarina Bernardo", "responsavel": "Thaiani", "ultima_dias": 20}],

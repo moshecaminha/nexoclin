@@ -1378,7 +1378,7 @@ data_ultima: só quando ultima_consulta = data: a data da consulta em DD/MM/AAAA
 sinal: sinal de gravidade da criança AGORA, nas palavras da família.
 - emergencia: convulsão agora, lábios/rosto roxos, não respira/muita falta de ar, desmaio, não acorda, manchas roxas que não somem.
 - alerta: muito molinha/prostrada, febre em bebê com MENOS DE 3 MESES (idade dita), vômitos sem parar, sem fazer xixi, piora rápida. Febre sem idade conhecida ou em criança maior NÃO é alerta (a triagem pergunta a idade).
-- nenhum: o resto. Expressões ("que Deus derrame bênçãos"), descrição automática de foto, fato passado já resolvido e resultado de exame antigo NÃO são sinal agora.
+- nenhum: o resto. Expressões ("que Deus derrame bênçãos"), brincadeira ou exagero ("quase desmaiando de rir kkk"), descrição automática de foto, fato passado já atendido ("fomos à emergência ontem"), família que JÁ ESTÁ no hospital sendo atendida, e resultado de exame NÃO são sinal agora.
 quer_agendar: true só se a família pede para marcar/remarcar/ver horário. "da última consulta pra cá" não é pedido de agenda.` },
           { role: "user", content: `Conversa recente:\n${antes}\n\nMENSAGEM NOVA da família:\n${texto}` },
         ],
@@ -1398,6 +1398,12 @@ quer_agendar: true só se a família pede para marcar/remarcar/ver horário. "da
   }
 }
 
+/** Familia ja esta no hospital/emergencia sendo atendida (dito no texto). */
+function jaNoHospital(texto: string): boolean {
+  return /(estou|estamos|to|ta|esta|estao|ja estamos|chegamos)\s+(aqui\s+)?(no|na|em)\s+(hospital|emergencia|pronto|upa|barra d.?or|copa d.?or|rios d.?or|clinica)|ja estao (vendo|atendendo|examinando)|internad/
+    .test(semAcento(texto));
+}
+
 /**
  * Conferencia da leitura contra o texto (o modelo as vezes completa o que nao
  * foi dito): nome de crianca so vale se aparece escrito; "primeira vez" so se a
@@ -1415,6 +1421,14 @@ function sanear(l: Leitura | null, texto: string): Leitura | null {
     l.ultima_consulta = "nao_falou";
   }
   if ((l.data_ultima || l.meses_desde_ultima != null) && l.ultima_consulta !== "nao_lembra") l.ultima_consulta = "data";
+  // So midia, sem palavra da familia: nada a confirmar como sinal.
+  const soMidia = !t.replace(/\[[^\]]*\]/g, " ").replace(/[^a-z0-9]/g, "").length;
+  if (soMidia) l.sinal = "nenhum";
+  // Ja esta no hospital / emergencia sendo vista: mandar ao pronto-socorro nao ajuda.
+  if (jaNoHospital(texto)) l.sinal = "nenhum";
+  // Mes sem dia: o modelo as vezes completa com dia 1; sem dia escrito, vale o mes (fim do mes, a favor da familia).
+  const mDia = (l.data_ultima ?? "").match(/^\s*\d{1,2}\/(\d{1,2})\/(\d{4})\s*$/);
+  if (mDia && !/\d{1,2}\s*\/\s*\d{1,2}|\bdia\s+\d/.test(t)) l.data_ultima = `${mDia[1].padStart(2, "0")}/${mDia[2]}`;
   // Febre sozinha so e alerta em bebe com menos de 3 meses (idade dita). Sem outro
   // sinal e sem essa idade, nao e alerta: a triagem pergunta a idade e segue.
   if (l.sinal === "alerta" && /febre/.test(t) &&
@@ -1502,7 +1516,9 @@ async function confirmarSinal(texto: string, conversa = ""): Promise<"emergencia
             "nenhum: a palavra aparece em outro sentido (\"que Deus derrame bênçãos\", \"morri de rir\"), " +
             "é negada (\"não está roxo\"), é do passado já resolvido, é sobre outra pessoa saudável, " +
             "é dúvida hipotética, ou os sintomas são leves (catarro, tosse, remela, febre sem idade conhecida ou em criança maior), " +
-            "ou não é sobre o corpo da criança (\"a saturação do vídeo/da foto\", cor, edição de imagem). " +
+            "ou não é sobre o corpo da criança (\"a saturação do vídeo/da foto\", cor, edição de imagem), " +
+            "é brincadeira/exagero (\"quase desmaiando de rir kkk\"), já foi atendido (\"fomos à emergência ontem\", laudo) " +
+            "ou a família JÁ ESTÁ no hospital sendo atendida. " +
             "Use a conversa recente para entender o sentido; decida pela MENSAGEM NOVA." },
           { role: "user", content: (conversa ? `Conversa recente:\n${conversa.slice(-2500)}\n\n` : "") +
             `MENSAGEM NOVA da família:\n${texto.slice(0, 3000)}` },
@@ -1715,6 +1731,7 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
       `${m.direction === "in" ? "FAMÍLIA" : m.author === "assistente" ? "ASSISTENTE" : "MÉDICO/EQUIPE"}: ${String(m.body ?? "").slice(0, 300)}`).join("\n");
     sinal = await confirmarSinal(texto, conversaTxt);
     if (medicoDepois && sinal !== "emergencia") sinal = null;   // so emergencia nova fura a conversa com o medico
+    if (jaNoHospital(texto)) sinal = null;                      // ja esta sendo atendida: acolhe, nao manda ao PS
   }
   if (sinal && sinal !== "nenhum") {
     const grave = sinal === "emergencia";
