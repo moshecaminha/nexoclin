@@ -293,8 +293,16 @@ const FORMATO = {
           type: "string",
           enum: ["nenhum", "clinico", "administrativo", "pedido_humano"],
         },
+        mensagem_tipo: {
+          type: "string",
+          enum: ["demanda_clinica", "administrativo", "resposta_ou_agradecimento"],
+          description: "O que a ÚLTIMA mensagem da família traz. demanda_clinica: sintoma, dúvida de saúde, " +
+            "pedido de orientação, exame para o médico avaliar. administrativo: atestado, receita, agenda, valor, " +
+            "documento. resposta_ou_agradecimento: agradecimento, notícia, atualização, 'ok', 'estou aguardando', " +
+            "resposta a uma pergunta já feita, sem pedido novo.",
+        },
       },
-      required: ["resposta", "dados", "risco", "encaminhar_humano", "tipo_encaminhamento"],
+      required: ["resposta", "dados", "risco", "encaminhar_humano", "tipo_encaminhamento", "mensagem_tipo"],
     },
   },
 };
@@ -1207,6 +1215,7 @@ function avisoIntervalo(nome: string | null, idadeMeses: number | null = null): 
     "*1* para agendar · *2* para falar com a secretária\n\n" +
     "_O intervalo entre consultas pode variar conforme a necessidade de cada criança._";
 }
+const DICA_TIPO = "Se a família só agradece, dá notícia ou confirma algo, responda curto e cordial, sem perguntas.";
 const MSG_INTERVALO_REFORCO =
   "Por segurança da criança, não consigo orientar por aqui neste momento. " +
   "Responda *1* para agendar a consulta ou *2* para falar com a secretária.";
@@ -1257,7 +1266,7 @@ async function ultimaDoHistorico(clinic: string, paciente: string, responsavel: 
  */
 async function conferirIntervalo(
   conv: string, dados: Record<string, string>, idadeMeses: number | null, textoFamilia = "", perguntaIA = "",
-  quem: any = null,
+  quem: any = null, demanda = true,
 ) {
   const { data: c } = await sb.from("conversations")
     .select("clinic_id, bloqueio_em, paciente_nome, paciente_idade").eq("id", conv).maybeSingle();
@@ -1267,18 +1276,21 @@ async function conferirIntervalo(
   // So vale se a IA acabou de perguntar da ultima consulta: sem isso, um relato
   // qualquer ("desde quarta... ela faz uma refeicao") virava bloqueio.
   const perguntou = /[úu]ltima consulta/i.test(perguntaIA);
+  // O protocolo protege a ORIENTACAO clinica: agradecimento, noticia ou pedido
+  // administrativo nunca pausam o atendimento (salvo resposta a nossa pergunta).
+  if (!demanda && !perguntou) return null;
+  const confirmandoAgenda = /consta (aqui )?na agenda/i.test(perguntaIA);
   const falaDaConsulta = perguntou && RE_DATA_CONSULTA.test(textoFamilia);
   // Historico oficial da agenda vale mais que a lembranca da familia.
   const doHistorico = await ultimaDoHistorico(c.clinic_id, String(dados.paciente_nome ?? c.paciente_nome ?? ""),
     String(dados.responsavel_nome ?? ""), quem);
-  if (doHistorico && !dados.ultima_consulta) {
-    await sb.rpc("nx_agent_aplicar", {
-      p_conv: conv, p_risco: "", p_encaminhar: false, p_manter_bot: true,
-      p_dados: [{ chave: "ultima_consulta", valor: `${doHistorico.data} (agenda da clínica)`, atencao: false },
-                { chave: "ja_paciente", valor: "sim", atencao: false }],
-    });
-  }
-  const ultima = doHistorico?.data || String(dados.ultima_consulta ?? "") || (falaDaConsulta ? textoFamilia : "");
+  // Familia respondeu a confirmacao: se trouxe outra data (consulta depois da
+  // que temos), vale a dela; "isso", "foi essa", "nao teve" confirmam a agenda.
+  const outraData = confirmandoAgenda && /\d|janeiro|fevereiro|mar[çc]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro|semana|m[êe]s/i.test(textoFamilia)
+    && !/^\s*(sim|isso|foi essa|exato|correto|certo)\b/i.test(textoFamilia);
+  const ultima = outraData ? textoFamilia
+    : doHistorico?.data || String(dados.ultima_consulta ?? "") || (falaDaConsulta ? textoFamilia : "");
+  const soAgenda = !!doHistorico && !outraData && !confirmandoAgenda;
   if (!ultima || (!doHistorico && RE_NAO.test(jaPaciente))) return null;      // paciente novo: segue a triagem
   let meses = idadeMeses;
   if (meses == null) {
@@ -1287,13 +1299,26 @@ async function conferirIntervalo(
   }
   if (meses == null) return null;                           // sem idade nao da para decidir
 
-  const lida = await mesesDesdeConsulta(ultima, dados.ultima_consulta ? "" : perguntaIA);
+  const lida = await mesesDesdeConsulta(ultima, outraData ? perguntaIA : (doHistorico || dados.ultima_consulta) ? "" : perguntaIA);
   if (!lida) return null;
   const { data: cl } = await sb.from("clinics").select("intervalo_folga_dias").eq("id", c.clinic_id).maybeSingle();
   const folga = Number(cl?.intervalo_folga_dias ?? 15);
   const limiteDias = intervaloMeses(meses) * 30 + folga;
   const vencido = lida.naoLembra || (lida.meses != null && lida.meses * 30.4 > limiteDias);
+  if (doHistorico || outraData) {
+    await sb.rpc("nx_agent_aplicar", {
+      p_conv: conv, p_risco: "", p_encaminhar: false, p_manter_bot: true,
+      p_dados: [{ chave: "ultima_consulta", valor: outraData ? textoFamilia.slice(0, 120) : `${doHistorico!.data} (agenda da clínica)`, atencao: false },
+                { chave: "ja_paciente", valor: "sim", atencao: false }],
+    });
+  }
   if (!vencido) return null;
+  // A agenda pode estar incompleta (importada): antes de pausar, confirma com a familia.
+  if (soAgenda) {
+    const nm = String(dados.paciente_nome ?? c.paciente_nome ?? "").split(/\s+/)[0] || "a criança";
+    return `Consta aqui na agenda que a última consulta de ${nm} foi em *${doHistorico!.data}*. ` +
+      `Teve alguma consulta depois disso? Se sim, me diga a data (dia/mês/ano ou mês/ano).`;
+  }
 
   await sb.from("conversations").update({
     bot_state: "bloq_intervalo", bloqueio_em: new Date().toISOString(), lembretes_bloq: 0,
@@ -1665,7 +1690,7 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
     `Clínica: ${ctx.clinica ?? "—"}\n` +
     `Paciente já identificado: ${ctx.paciente_nome ?? "ainda não"}\n` +
     `Idade: ${ctx.paciente_idade ?? "ainda não"}\n` +
-    familia(ctx.quem) +
+    familia(ctx.quem) + DICA_TIPO + "\n" +
     (cats.length ? `Categoria da queixa até aqui: ${catAtual ?? "nao_classificado"}\n` : "") +
     (jaPerguntadas.length
       ? `Perguntas que você JÁ FEZ nesta conversa (não repita nenhuma, nem com outras palavras):\n` +
@@ -1714,7 +1739,7 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
 
   let saida: {
     resposta: string; dados: any[]; risco: string;
-    encaminhar_humano: boolean; tipo_encaminhamento?: string; categoria?: string;
+    encaminhar_humano: boolean; tipo_encaminhamento?: string; categoria?: string; mensagem_tipo?: string;
   };
   try {
     saida = JSON.parse(j.choices?.[0]?.message?.content ?? "{}");
@@ -1758,7 +1783,7 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   for (const d of dados) if (d?.chave && d?.valor) juntos[d.chave] = String(d.valor);
   const aviso = await conferirIntervalo(conv, juntos,
     ctx.meses != null && Number.isFinite(Number(ctx.meses)) ? Number(ctx.meses) : null, texto,
-    falasIA[falasIA.length - 1] ?? "", ctx.quem ?? null);
+    falasIA[falasIA.length - 1] ?? "", ctx.quem ?? null, saida.mensagem_tipo === "demanda_clinica");
   if (aviso) return aviso;
 
   // Sem pergunta repetida e com palavras da idade (mamando so para bebe).
@@ -1778,7 +1803,8 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   // Atendimento novo comeca SEMPRE por quem e o paciente e a idade (pedido do
   // Rafael): o modelo as vezes pula direto para os sintomas.
   const temIdade = !!(ctx.paciente_idade || juntos.paciente_idade);
-  if (!temIdade && risco !== "emergencia" && !/idade/i.test(final)) {
+  // So para demanda clinica nova: agradecimento ou noticia nao vira interrogatorio.
+  if (!temIdade && risco !== "emergencia" && !/idade/i.test(final) && saida.mensagem_tipo === "demanda_clinica") {
     const crs = (ctx.quem?.criancas ?? []).map((c: any) => c?.nome).filter(Boolean);
     const nomeConv = String(juntos.paciente_nome ?? ctx.paciente_nome ?? "").trim();
     const pergunta = nomeConv
