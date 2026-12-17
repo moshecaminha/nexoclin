@@ -190,7 +190,9 @@ def rodar_caso(i, caso):
         if "ia" in passo:      # mensagem anterior da IA (contexto)
             msg(conv, "out", "assistente", texto(passo["ia"])); log.append(f"   IA*: {texto(passo['ia'])}"); continue
         if "equipe" in passo:
-            msg(conv, "out", "equipe", texto(passo["equipe"])); log.append(f"   Equipe*: {texto(passo['equipe'])}"); continue
+            msg(conv, "out", "equipe", texto(passo["equipe"])); log.append(f"   Equipe*: {texto(passo['equipe'])}")
+            rest("PATCH", f"conversations?id=eq.{conv}", {"bot_active": False})   # como em producao: medico respondeu, IA sai
+            continue
         if "estado" in passo:  # força estado da conversa (ex.: já pausada)
             rest("PATCH", f"conversations?id=eq.{conv}", passo["estado"]); continue
         t = texto(passo["familia"])

@@ -1162,8 +1162,12 @@ const MSG_INTERVALO_REFORCO =
 const MSG_SECRETARIA = "Certo! Vou chamar a secretária para falar com você por aqui. 💙";
 
 /** Ha demanda clinica: a mensagem traz uma, ou responde a uma aberta nas ultimas 24h. */
-function demandaClinica(tipo: string | undefined, dados: Record<string, string>) {
+function demandaClinica(tipo: string | undefined, dados: Record<string, string>, ultimaFala = "") {
   if (tipo === "demanda_clinica") return true;
+  // Continuacao so quando a familia responde a uma PERGUNTA do consultorio
+  // ("4 anos" depois de "qual a idade?"). Cumprimento, agradecimento ou noticia
+  // depois da conversa com o medico nao reabrem o protocolo.
+  if (tipo !== "resposta" || !/\?/.test(ultimaFala)) return false;
   // Com demanda aberta, a continuacao da conversa vale ("4 anos", "sim"), qualquer que
   // seja a etiqueta do modelo: a etiqueta de uma resposta curta varia de uma vez para outra.
   const desde = Date.parse(String(dados.demanda_aberta ?? ""));
@@ -1303,7 +1307,7 @@ async function protocoloIntervalo(
 // Substitui as leituras por palavra-chave (agenda, data da consulta, "nao") e os
 // classificadores avulsos, que liam frases fora de contexto.
 type Leitura = {
-  tipo: "demanda_clinica" | "administrativo" | "agendamento" | "resposta_ou_agradecimento" | "cumprimento";
+  tipo: "demanda_clinica" | "administrativo" | "agendamento" | "resposta" | "agradecimento_ou_noticia" | "cumprimento";
   crianca_nome: string | null;
   idade: string | null;
   ultima_consulta: "nao_falou" | "data" | "nao_lembra" | "confirma_registro" | "primeira_vez";
@@ -1320,7 +1324,7 @@ const ESQUEMA_LEITURA = {
       type: "object", additionalProperties: false,
       required: ["tipo", "crianca_nome", "idade", "ultima_consulta", "meses_desde_ultima", "data_ultima", "sinal", "quer_agendar"],
       properties: {
-        tipo: { type: "string", enum: ["demanda_clinica", "administrativo", "agendamento", "resposta_ou_agradecimento", "cumprimento"] },
+        tipo: { type: "string", enum: ["demanda_clinica", "administrativo", "agendamento", "resposta", "agradecimento_ou_noticia", "cumprimento"] },
         crianca_nome: { type: ["string", "null"] },
         idade: { type: ["string", "null"] },
         ultima_consulta: { type: "string", enum: ["nao_falou", "data", "nao_lembra", "confirma_registro", "primeira_vez"] },
@@ -1358,7 +1362,8 @@ tipo (o que a MENSAGEM NOVA traz):
 - demanda_clinica: sintoma, dúvida de saúde, pedido de orientação, exame/resultado para o médico avaliar, piora.
 - administrativo: atestado, receita, relatório, documento, valor, pagamento, nota fiscal.
 - agendamento: quer marcar, remarcar, cancelar ou saber horário de consulta.
-- resposta_ou_agradecimento: responde a uma pergunta já feita (nome, idade, "sim", uma data), agradece, dá notícia, "ok", "estou aguardando". Sem pedido novo.
+- resposta: responde a uma pergunta já feita (nome, idade, "sim", "não", uma data, um detalhe do sintoma). Sem pedido novo.
+- agradecimento_ou_noticia: agradece, elogia, dá notícia ("deu certo", "melhorou"), "ok", "estou aguardando". Mesmo que venha logo depois de uma pergunta.
 - cumprimento: só "oi", "bom dia", sem assunto.
 crianca_nome: nome da criança de quem a mensagem fala (como a família escreveu, nome completo se houver); null se não der para saber.
 idade: idade da criança dita NA MENSAGEM NOVA ("2 anos e 9 meses"); null se não disse.
@@ -1366,13 +1371,13 @@ ultima_consulta (só sobre a ÚLTIMA CONSULTA da criança com o médico):
 - data: a mensagem diz quando foi ("06/11", "em julho", "há 2 meses"). meses_desde_ultima = meses desde essa data (mês sem ano = o mais recente já passado).
 - nao_lembra: diz claramente que não lembra/não sabe quando foi.
 - confirma_registro: a assistente perguntou se houve consulta depois de uma data registrada e a família confirma que não houve ("não", "foi essa", "isso").
-- primeira_vez: nunca consultou com o médico / ainda não é paciente.
+- primeira_vez: SÓ se a família disser que nunca consultou / ainda não é paciente.
 - nao_falou: qualquer outra coisa. A IDADE NÃO É DATA DE CONSULTA ("um ano", "tem 8 meses" é idade). Relato de sintoma ("desde quarta") não é data de consulta.
 meses_desde_ultima: só quando ultima_consulta = data; senão null.
 data_ultima: só quando ultima_consulta = data: a data da consulta em DD/MM/AAAA, ou MM/AAAA se só disse o mês ("agosto de 2026" -> 08/2026; "agosto" -> o agosto mais recente já passado; "há 2 meses" -> calcule a partir de hoje). Senão null.
 sinal: sinal de gravidade da criança AGORA, nas palavras da família.
 - emergencia: convulsão agora, lábios/rosto roxos, não respira/muita falta de ar, desmaio, não acorda, manchas roxas que não somem.
-- alerta: muito molinha/prostrada, febre em bebê < 3 meses, vômitos sem parar, sem fazer xixi, piora rápida.
+- alerta: muito molinha/prostrada, febre em bebê com MENOS DE 3 MESES (idade dita), vômitos sem parar, sem fazer xixi, piora rápida. Febre sem idade conhecida ou em criança maior NÃO é alerta (a triagem pergunta a idade).
 - nenhum: o resto. Expressões ("que Deus derrame bênçãos"), descrição automática de foto, fato passado já resolvido e resultado de exame antigo NÃO são sinal agora.
 quer_agendar: true só se a família pede para marcar/remarcar/ver horário. "da última consulta pra cá" não é pedido de agenda.` },
           { role: "user", content: `Conversa recente:\n${antes}\n\nMENSAGEM NOVA da família:\n${texto}` },
@@ -1381,11 +1386,44 @@ quer_agendar: true só se a família pede para marcar/remarcar/ver horário. "da
     });
     const j = await r.json().catch(() => ({}));
     const bruto = j?.choices?.[0]?.message?.content;
-    return bruto ? JSON.parse(bruto) as Leitura : null;
+    if (!bruto) { console.error("leitura sem resposta", JSON.stringify(j?.error ?? j).slice(0, 300)); return null; }
+    const lida = JSON.parse(bruto) as Leitura;
+    // registro para auditoria (revisao diaria, investigacao de erro)
+    await sb.from("wa_interp").insert({ conversation_id: conv, texto: texto.slice(0, 1000), estado: "leitura",
+      ped: lida, origem: "leitura" }).then(() => {}, () => {});
+    return lida;
   } catch (e) {
     console.error("leitura:", e instanceof Error ? e.message : e);
     return null;
   }
+}
+
+/**
+ * Conferencia da leitura contra o texto (o modelo as vezes completa o que nao
+ * foi dito): nome de crianca so vale se aparece escrito; "primeira vez" so se a
+ * familia disse; data extraida vale qualquer que seja a etiqueta.
+ */
+function sanear(l: Leitura | null, texto: string): Leitura | null {
+  if (!l) return l;
+  const t = semAcento(texto);
+  if (l.crianca_nome) {
+    const p = semAcento(l.crianca_nome).split(/\s+/)[0];
+    if (!p || !new RegExp(`\\b${p.replace(/[^a-z]/g, "")}\\b`).test(t)) l.crianca_nome = null;
+  }
+  if (l.ultima_consulta === "primeira_vez" &&
+      !/(primeira|nunca|ainda nao (e|foi|consult|passou)|nao (e|era|sou) paciente|^\s*nao\b)/.test(t)) {
+    l.ultima_consulta = "nao_falou";
+  }
+  if ((l.data_ultima || l.meses_desde_ultima != null) && l.ultima_consulta !== "nao_lembra") l.ultima_consulta = "data";
+  // Febre sozinha so e alerta em bebe com menos de 3 meses (idade dita). Sem outro
+  // sinal e sem essa idade, nao e alerta: a triagem pergunta a idade e segue.
+  if (l.sinal === "alerta" && /febre/.test(t) &&
+      !/(mole|molinh|prostr|abatid|vomit|xixi|respir|cansad|gemen|roxo|convuls|acord|respond|desmai|mancha|choro)/.test(t)) {
+    const id = semAcento(`${l.idade ?? ""} ${t}`);
+    const bebe = /\b([0-9]|[1-8][0-9])\s*dias?\b|\b([1-9]|1[0-2])\s*semanas?\b|\b(1|2|um|dois)\s*m[eê]s(es)?\b|recem.nascid/.test(id);
+    if (!bebe) l.sinal = "nenhum";
+  }
+  return l;
 }
 
 /** Dias desde uma data registrada: "11/04/2026", "11/04/26", "06/11" (sem ano = mais recente), "04/2026". */
@@ -1398,7 +1436,9 @@ function diasDesde(valor: string): number | null {
     const ano = Number(m[3].length === 2 ? "20" + m[3] : m[3]);
     d = new Date(ano, Number(m[2]) - 1, Number(m[1]), 12);
   } else if ((m = v.match(/\b(\d{1,2})\/(\d{4})\b/))) {
-    d = new Date(Number(m[2]), Number(m[1]) - 1, 15, 12);
+    // so o mes: conta a favor da familia (ultimo dia do mes, nunca depois de hoje)
+    d = new Date(Number(m[2]), Number(m[1]), 0, 12);
+    if (d > hoje) d = hoje;
   } else if ((m = v.match(/\b(\d{1,2})\/(\d{1,2})\b/))) {
     d = new Date(hoje.getFullYear(), Number(m[2]) - 1, Number(m[1]), 12);
     if (d > hoje) d.setFullYear(d.getFullYear() - 1);
@@ -1409,8 +1449,9 @@ function diasDesde(valor: string): number | null {
     const im = MES.findIndex((n) => new RegExp(`\\b${n}\\b`).test(t));
     if (im >= 0) {
       const ano = t.match(/\b(20\d{2})\b/);
-      d = new Date(ano ? Number(ano[1]) : hoje.getFullYear(), im, 15, 12);
-      if (!ano && d > hoje) d.setFullYear(d.getFullYear() - 1);
+      d = new Date(ano ? Number(ano[1]) : hoje.getFullYear(), im + 1, 0, 12);   // ultimo dia do mes
+      if (!ano && new Date(d.getFullYear(), im, 1) > hoje) d = new Date(d.getFullYear() - 1, im + 1, 0, 12);
+      if (d > hoje) d = hoje;
     }
   }
   if (!d || isNaN(d.getTime())) return null;
@@ -1439,7 +1480,7 @@ const ESQUEMA_SINAL = {
  * mesmo um sinal de alarme da crianca AGORA. Se a checagem falhar, vale a
  * lista (na duvida, protege).
  */
-async function confirmarSinal(texto: string): Promise<"emergencia" | "alerta" | "nenhum"> {
+async function confirmarSinal(texto: string, conversa = ""): Promise<"emergencia" | "alerta" | "nenhum"> {
   const chave = Deno.env.get("OPENAI_API_KEY");
   const porLista = RE_GRAVE.test(texto.toLowerCase()) ? "emergencia" : "alerta";
   if (!chave) return porLista;
@@ -1457,11 +1498,14 @@ async function confirmarSinal(texto: string): Promise<"emergencia" | "alerta" | 
             "emergencia: convulsão, lábios/rosto roxos, muita dificuldade para respirar ou peito afundando, " +
             "não acorda, manchas roxas que não somem, desmaio.\n" +
             "alerta: muito molinho/prostrado, não mama/não bebe, sem xixi, vomitando tudo, choro que não para, " +
-            "gemência, respiração rápida, bebê pequeno com febre.\n" +
+            "gemência, respiração rápida, febre em bebê com menos de 3 meses (só se a idade foi dita).\n" +
             "nenhum: a palavra aparece em outro sentido (\"que Deus derrame bênçãos\", \"morri de rir\"), " +
             "é negada (\"não está roxo\"), é do passado já resolvido, é sobre outra pessoa saudável, " +
-            "é dúvida hipotética, ou os sintomas são leves (catarro, tosse, remela, febre comum em criança maior)." },
-          { role: "user", content: texto.slice(0, 3000) },
+            "é dúvida hipotética, ou os sintomas são leves (catarro, tosse, remela, febre sem idade conhecida ou em criança maior), " +
+            "ou não é sobre o corpo da criança (\"a saturação do vídeo/da foto\", cor, edição de imagem). " +
+            "Use a conversa recente para entender o sentido; decida pela MENSAGEM NOVA." },
+          { role: "user", content: (conversa ? `Conversa recente:\n${conversa.slice(-2500)}\n\n` : "") +
+            `MENSAGEM NOVA da família:\n${texto.slice(0, 3000)}` },
         ],
       }),
     });
@@ -1596,7 +1640,7 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   // LEITURA unica da mensagem: tudo daqui para baixo decide em cima dela.
   const { data: quemFam } = await sb.rpc("nx_conv_quem", { p_conv: conv });
   const nomesFam: string[] = (quemFam?.criancas ?? []).map((c: any) => String(c?.nome ?? "")).filter(Boolean);
-  const leitura = await ler(conv, texto, nomesFam);
+  const leitura = sanear(await ler(conv, texto, nomesFam), texto);
 
   // 2) Saude mental e bandeira vermelha. Rodam ANTES da checagem de IA ativa:
   //    mesmo com a IA pausada por alguem da equipe, o aviso sai.
@@ -1655,7 +1699,23 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   // e o modelo ("que o Senhor derrame bencaos" nao e AVC).
   // Lista de palavras e leitura levantam a suspeita; uma segunda leitura focada confirma.
   const suspeita = bandeira === true || (!!leitura && leitura.sinal !== "nenhum");
-  const sinal = suspeita ? await confirmarSinal(texto) : null;
+  let sinal: "emergencia" | "alerta" | "nenhum" | null = null;
+  if (suspeita) {
+    const { data: rec } = await sb.from("messages").select("direction, author, body, created_at")
+      .eq("conversation_id", conv).order("created_at", { ascending: false }).limit(10);
+    const recentes = (rec ?? []).reverse();
+    // Alerta ja enviado e o medico/equipe respondeu depois: o medico esta cuidando,
+    // a IA nao repete o pronto-socorro a cada mensagem.
+    const iAlerta = recentes.map((m: any) => m.body).lastIndexOf(MSG_EMERGENCIA) >= 0
+      ? recentes.map((m: any) => m.body).lastIndexOf(MSG_EMERGENCIA)
+      : recentes.map((m: any) => m.body).lastIndexOf(MSG_ALERTA);
+    const medicoDepois = iAlerta >= 0 && recentes.slice(iAlerta + 1)
+      .some((m: any) => m.direction === "out" && m.author !== "assistente");
+    const conversaTxt = recentes.slice(0, -1).map((m: any) =>
+      `${m.direction === "in" ? "FAMÍLIA" : m.author === "assistente" ? "ASSISTENTE" : "MÉDICO/EQUIPE"}: ${String(m.body ?? "").slice(0, 300)}`).join("\n");
+    sinal = await confirmarSinal(texto, conversaTxt);
+    if (medicoDepois && sinal !== "emergencia") sinal = null;   // so emergencia nova fura a conversa com o medico
+  }
   if (sinal && sinal !== "nenhum") {
     const grave = sinal === "emergencia";
     const msg = grave ? MSG_EMERGENCIA : MSG_ALERTA;
@@ -1766,6 +1826,19 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   if (leitura) {
     const coletado: Record<string, string> = { ...(ctx.coletado ?? {}) };
     const novos: { chave: string; valor: string; atencao: boolean }[] = [];
+    // Familia passou a falar de OUTRA crianca: o que valia para a anterior
+    // (idade, ultima consulta, pausa) nao vale para esta.
+    const primeiro = (n: string) => semAcento(n).split(/\s+/)[0] ?? "";
+    const atual = String(coletado.paciente_nome ?? ctx.paciente_nome ?? "");
+    if (leitura.crianca_nome && atual && primeiro(leitura.crianca_nome) !== primeiro(atual)) {
+      await sb.from("conversations").update({ paciente_nome: leitura.crianca_nome, paciente_idade: null, patient_id: null })
+        .eq("id", conv);
+      await sb.from("collected_data").delete().eq("conversation_id", conv)
+        .in("chave", ["paciente_nome", "paciente_idade", "ultima_consulta", "ja_paciente", "intervalo_vencido"]);
+      for (const k of ["paciente_nome", "paciente_idade", "ultima_consulta", "ja_paciente", "intervalo_vencido"]) delete coletado[k];
+      ctx.paciente_nome = leitura.crianca_nome; ctx.paciente_idade = null; ctx.meses = null;
+      novos.push({ chave: "paciente_nome", valor: leitura.crianca_nome, atencao: false });
+    }
     if (leitura.crianca_nome && !coletado.paciente_nome && !ctx.paciente_nome) {
       novos.push({ chave: "paciente_nome", valor: leitura.crianca_nome, atencao: false });
     }
@@ -1775,7 +1848,7 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
       await sb.rpc("nx_agent_aplicar", { p_conv: conv, p_risco: "", p_encaminhar: false, p_manter_bot: true, p_dados: novos });
       for (const d of novos) coletado[d.chave] = d.valor;
     }
-    if (demandaClinica(leitura.tipo, coletado)) {
+    if (demandaClinica(leitura.tipo, coletado, ultimaIA)) {
       const temIdade = !!(ctx.paciente_idade || coletado.paciente_idade);
       if (!temIdade) {
         const crs = nomesFam;
