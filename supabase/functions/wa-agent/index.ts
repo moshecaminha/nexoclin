@@ -405,6 +405,8 @@ function familia(quem: any): string {
       "Pergunte isso uma vez só.\n";
   }
   const cr = (quem.criancas ?? []).map((c: any) => c.nome).filter(Boolean);
+  const hist = (quem.criancas ?? []).filter((c: any) => c?.nome && c?.ultima_consulta)
+    .map((c: any) => `${c.nome}: última consulta em ${c.ultima_consulta}${c.medico ? ` com ${c.medico}` : ""}`);
   return `Responsável já cadastrado: ${quem.responsavel_nome ?? "sem nome"}\n` +
     (cr.length
       ? `Crianças deste responsável: ${cr.join(", ")}. ` +
@@ -413,7 +415,9 @@ function familia(quem: any): string {
         `mesmo que um nome já tenha aparecido. Confirme UMA vez só, no começo do atendimento; ` +
         `depois de confirmado, não pergunte de novo. Nunca misture sintomas de irmãos.\n`
       : "Ainda sem criança cadastrada para este responsável.\n") +
-    "Se ultima_consulta ainda não está nos dados já coletados, depois de confirmada a criança (e a idade), " +
+    (hist.length ? `Histórico na agenda da clínica (dado oficial, NÃO pergunte a data da última consulta ` +
+      `dessas crianças): ${hist.join("; ")}.\n` : "") +
+    "Se ultima_consulta ainda não está nos dados já coletados nem no histórico, depois de confirmada a criança (e a idade), " +
     "pergunte UMA vez, numa mensagem separada, a DATA da ÚLTIMA CONSULTA com o médico, pedindo dia/mês/ano ou " +
     "mês/ano (ex.: \"06/11/2025\" ou \"novembro de 2025\"), e anote em dados como ultima_consulta " +
     "(se a família não lembrar, ultima_consulta = \"não lembra\").\n";
@@ -1208,12 +1212,52 @@ const MSG_INTERVALO_REFORCO =
   "Responda *1* para agendar a consulta ou *2* para falar com a secretária.";
 const MSG_SECRETARIA = "Certo! Vou chamar a secretária para falar com você por aqui. 💙";
 
+const semAcento = (x: string) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+/**
+ * Ultima consulta REALIZADA desta crianca na agenda da clinica (inclui o
+ * historico importado da agenda antiga). Primeiro pelas criancas da familia
+ * deste telefone; senao pelo nome completo na clinica, so se houver um unico
+ * paciente com esse nome (e, havendo, com o mesmo primeiro nome do responsavel).
+ */
+async function ultimaDoHistorico(clinic: string, paciente: string, responsavel: string, quem: any) {
+  const alvo = semAcento(paciente).split(/\s+/).filter(Boolean);
+  if (!alvo.length) return null;
+  const crs: any[] = (quem?.criancas ?? []).filter((c: any) => c?.ultima_consulta);
+  const daFamilia = crs.filter((c) => {
+    const n = semAcento(String(c.nome ?? "")).split(/\s+/);
+    return n[0] === alvo[0] && (alvo.length < 2 || n.length < 2 || n.includes(alvo[alvo.length - 1]) || n.length === 1);
+  });
+  if (daFamilia.length === 1) return { data: String(daFamilia[0].ultima_consulta), medico: daFamilia[0].medico ?? null };
+  if (alvo.length < 2) return null;                         // so o primeiro nome: ambiguo fora da familia
+  const { data: pacs } = await sb.from("patients").select("id, nome, responsavel")
+    .eq("clinic_id", clinic).ilike("nome", `${alvo[0]}%`).limit(50);
+  let cand = (pacs ?? []).filter((p: any) => {
+    const n = semAcento(String(p.nome ?? "")).split(/\s+/);
+    return n[0] === alvo[0] && n.length >= 2 && n[n.length - 1] === alvo[alvo.length - 1];
+  });
+  const r0 = semAcento(responsavel).split(/\s+/)[0];
+  if (cand.length > 1 && r0) cand = cand.filter((p: any) => semAcento(String(p.responsavel ?? "")).startsWith(r0));
+  if (cand.length > 1) {                                   // duplicata sem historico nao conta
+    const { data: com } = await sb.from("appointments").select("patient_id")
+      .in("patient_id", cand.map((p: any) => p.id)).eq("status", "realizada");
+    const ids = new Set((com ?? []).map((a: any) => a.patient_id));
+    cand = cand.filter((p: any) => ids.has(p.id));
+  }
+  if (cand.length !== 1) return null;
+  const { data: ap } = await sb.from("appointments").select("scheduled_at, profissional_nome")
+    .eq("patient_id", cand[0].id).eq("status", "realizada").order("scheduled_at", { ascending: false }).limit(1).maybeSingle();
+  if (!ap) return null;
+  const d = new Date(new Date(ap.scheduled_at).getTime() - 3 * 3600e3).toISOString().slice(0, 10).split("-");
+  return { data: `${d[2]}/${d[1]}/${d[0]}`, medico: ap.profissional_nome ?? null };
+}
+
 /**
  * Confere o intervalo quando ja se sabe a idade e a ultima consulta. Devolve
  * o aviso (e pausa o pre-atendimento) ou null para seguir normalmente.
  */
 async function conferirIntervalo(
   conv: string, dados: Record<string, string>, idadeMeses: number | null, textoFamilia = "", perguntaIA = "",
+  quem: any = null,
 ) {
   const { data: c } = await sb.from("conversations")
     .select("clinic_id, bloqueio_em, paciente_nome, paciente_idade").eq("id", conv).maybeSingle();
@@ -1224,8 +1268,18 @@ async function conferirIntervalo(
   // qualquer ("desde quarta... ela faz uma refeicao") virava bloqueio.
   const perguntou = /[úu]ltima consulta/i.test(perguntaIA);
   const falaDaConsulta = perguntou && RE_DATA_CONSULTA.test(textoFamilia);
-  const ultima = String(dados.ultima_consulta ?? "") || (falaDaConsulta ? textoFamilia : "");
-  if (!ultima || RE_NAO.test(jaPaciente)) return null;      // paciente novo: segue a triagem
+  // Historico oficial da agenda vale mais que a lembranca da familia.
+  const doHistorico = await ultimaDoHistorico(c.clinic_id, String(dados.paciente_nome ?? c.paciente_nome ?? ""),
+    String(dados.responsavel_nome ?? ""), quem);
+  if (doHistorico && !dados.ultima_consulta) {
+    await sb.rpc("nx_agent_aplicar", {
+      p_conv: conv, p_risco: "", p_encaminhar: false, p_manter_bot: true,
+      p_dados: [{ chave: "ultima_consulta", valor: `${doHistorico.data} (agenda da clínica)`, atencao: false },
+                { chave: "ja_paciente", valor: "sim", atencao: false }],
+    });
+  }
+  const ultima = doHistorico?.data || String(dados.ultima_consulta ?? "") || (falaDaConsulta ? textoFamilia : "");
+  if (!ultima || (!doHistorico && RE_NAO.test(jaPaciente))) return null;      // paciente novo: segue a triagem
   let meses = idadeMeses;
   if (meses == null) {
     const idade = dados.paciente_idade ?? c.paciente_idade ?? null;
@@ -1704,13 +1758,23 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   for (const d of dados) if (d?.chave && d?.valor) juntos[d.chave] = String(d.valor);
   const aviso = await conferirIntervalo(conv, juntos,
     ctx.meses != null && Number.isFinite(Number(ctx.meses)) ? Number(ctx.meses) : null, texto,
-    falasIA[falasIA.length - 1] ?? "");
+    falasIA[falasIA.length - 1] ?? "", ctx.quem ?? null);
   if (aviso) return aviso;
 
   // Sem pergunta repetida e com palavras da idade (mamando so para bebe).
   let final = semRepetir(saida.resposta, falasIA)
     .replace(/,?\s*ou (ligue|ligar|chame|chamar)( (para|pro|o))? (o )?(\*?SAMU\*?\s*)?\(?\*?192\*?\)?/gi, "")
     .replace(/(ligue|ligar)( (para|pro))? (o )?(\*?SAMU\*?\s*)?\*?192\*?\s*(ou\s*)?/gi, "");
+  // Quem tem consulta na agenda da clinica nao responde de novo a data.
+  if (/[úu]ltima consulta/i.test(final)) {
+    const { data: cvc } = await sb.from("conversations").select("clinic_id").eq("id", conv).maybeSingle();
+    const h = await ultimaDoHistorico(String(cvc?.clinic_id ?? ""), String(juntos.paciente_nome ?? ctx.paciente_nome ?? ""),
+      String(juntos.responsavel_nome ?? ""), ctx.quem ?? null).catch(() => null);
+    if (h) {
+      const resto = final.split(/(?<=[.?!])\s+/).filter((f) => !/[úu]ltima consulta/i.test(f)).join(" ").trim();
+      final = resto || `Vi aqui na agenda que a última consulta foi em ${h.data}. Me conta o que está acontecendo?`;
+    }
+  }
   // Atendimento novo comeca SEMPRE por quem e o paciente e a idade (pedido do
   // Rafael): o modelo as vezes pula direto para os sintomas.
   const temIdade = !!(ctx.paciente_idade || juntos.paciente_idade);
