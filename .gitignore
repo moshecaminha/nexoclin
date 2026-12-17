@@ -1,2 +1,3 @@
 supabase/.temp/
 supabase/functions/wa-agent-teste/
+__pycache__/
