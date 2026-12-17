@@ -1221,6 +1221,14 @@ const MSG_INTERVALO_REFORCO =
   "Responda *1* para agendar a consulta ou *2* para falar com a secretária.";
 const MSG_SECRETARIA = "Certo! Vou chamar a secretária para falar com você por aqui. 💙";
 
+/** Ha demanda clinica: a mensagem traz uma, ou responde a uma aberta nas ultimas 24h. */
+function demandaClinica(tipo: string | undefined, dados: Record<string, string>) {
+  if (tipo === "demanda_clinica") return true;
+  // Com demanda aberta, a continuacao da conversa vale ("4 anos", "sim"), qualquer que
+  // seja a etiqueta do modelo: a etiqueta de uma resposta curta varia de uma vez para outra.
+  const desde = Date.parse(String(dados.demanda_aberta ?? ""));
+  return Number.isFinite(desde) && Date.now() - desde < 24 * 3600e3;
+}
 const semAcento = (x: string) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
 /**
  * Ultima consulta REALIZADA desta crianca na agenda da clinica (inclui o
@@ -1286,7 +1294,8 @@ async function conferirIntervalo(
     String(dados.responsavel_nome ?? ""), quem);
   // Familia respondeu a confirmacao: se trouxe outra data (consulta depois da
   // que temos), vale a dela; "isso", "foi essa", "nao teve" confirmam a agenda.
-  const outraData = confirmandoAgenda && /\d|janeiro|fevereiro|mar[çc]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro|semana|m[êe]s/i.test(textoFamilia)
+  const outraData = confirmandoAgenda &&
+    /\d|\b(janeiro|fevereiro|mar[çc]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro|semanas?|m[êe]s(es)?)\b/i.test(textoFamilia)
     && !/^\s*(sim|isso|foi essa|exato|correto|certo)\b/i.test(textoFamilia);
   const ultima = outraData ? textoFamilia
     : doHistorico?.data || String(dados.ultima_consulta ?? "") || (falaDaConsulta ? textoFamilia : "");
@@ -1757,6 +1766,11 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   const novaCat = cat && cat.codigo !== catAtual && (cat.codigo !== "nao_classificado" || !catAtual)
     ? cat : null;
   const dados = [...(saida.dados ?? [])];
+  // Demanda clinica aberta neste atendimento: respostas seguintes ("4 anos",
+  // "sim") continuam valendo para o protocolo; agradecimento solto, nao.
+  if (saida.mensagem_tipo === "demanda_clinica") {
+    dados.push({ chave: "demanda_aberta", valor: new Date().toISOString(), atencao: false });
+  }
   if (novaCat) {
     await sb.from("conversations").update({ queixa_categoria: novaCat.codigo }).eq("id", conv);
     if (novaCat.codigo !== "nao_classificado") {
@@ -1783,7 +1797,7 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
   for (const d of dados) if (d?.chave && d?.valor) juntos[d.chave] = String(d.valor);
   const aviso = await conferirIntervalo(conv, juntos,
     ctx.meses != null && Number.isFinite(Number(ctx.meses)) ? Number(ctx.meses) : null, texto,
-    falasIA[falasIA.length - 1] ?? "", ctx.quem ?? null, saida.mensagem_tipo === "demanda_clinica");
+    falasIA[falasIA.length - 1] ?? "", ctx.quem ?? null, demandaClinica(saida.mensagem_tipo, juntos));
   if (aviso) return aviso;
 
   // Sem pergunta repetida e com palavras da idade (mamando so para bebe).
@@ -1811,7 +1825,9 @@ async function agenteInterno(conv: string, texto: string): Promise<string | null
       ? `É sobre ${nomeConv.split(/\s+/)[0]}, certo? Qual a idade dele(a) hoje?`
       : crs.length === 1
         ? `É sobre ${crs[0]}? Qual a idade dele(a) hoje?`
-        : "Para quem é o atendimento? Me diga o *nome* e a *idade* da criança, por favor.";
+        : crs.length > 1
+          ? `É sobre ${crs.slice(0, -1).join(", ")} ou ${crs[crs.length - 1]}? E qual a idade dele(a) hoje?`
+          : "Para quem é o atendimento? Me diga o *nome* e a *idade* da criança, por favor.";
     final = `Obrigada por contar. Antes de seguir, preciso confirmar quem é o paciente. ${pergunta}`;
   }
   const idadeMeses = Number(ctx.meses ?? NaN);
